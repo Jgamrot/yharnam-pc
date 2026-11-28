@@ -31,6 +31,12 @@ public:
     void CopyBetweenMsImages(u32 width, u32 height, u32 num_samples, vk::Format pixel_format,
                              bool src_msaa, vk::Image source, vk::Image dest);
 
+    /// Fullscreen fragment blit copying a single-sample depth aspect (D32Sfloat / D32SfloatS8Uint)
+    /// into a matching R32Sfloat color attachment via TMU + ROP (avoids slow driver depth->color
+    /// vkCmdCopyImage / buffer-copy decompression fallbacks).
+    void CopyDepthToColor(u32 width, u32 height, vk::Format src_pixel_format,
+                          vk::Format dst_pixel_format, vk::Image source, vk::Image dest);
+
 private:
     void CreateShaders();
     void CreatePipelineLayouts();

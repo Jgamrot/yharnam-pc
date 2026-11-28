@@ -368,6 +368,7 @@ void Runtime::CopyImage(VideoCore::Image* src, VideoCore::Image* dst) {
     }
 
     scheduler.EndRendering();
+    const TransferMark mark{*this, "image copy", *src};
 
     bool needs_flush =
         Transit(src, vk::ImageLayout::eTransferSrcOptimal, vk::PipelineStageFlagBits2::eCopy,
@@ -426,6 +427,7 @@ void Runtime::CopyImageWithBuffer(VideoCore::Image* src, VideoCore::Image* dst,
     }
 
     scheduler.EndRendering();
+    const TransferMark mark{*this, "image copy", *src};
 
     bool needs_flush =
         Transit(src, vk::ImageLayout::eTransferSrcOptimal, vk::PipelineStageFlagBits2::eCopy,
@@ -499,6 +501,7 @@ void Runtime::CopyMip(VideoCore::Image* src, VideoCore::Image* dst, u32 mip, u32
     SetBackingSamples(src, src->info.num_samples);
 
     scheduler.EndRendering();
+    const TransferMark mark{*this, "image copy", *src};
 
     bool needs_flush =
         Transit(src, vk::ImageLayout::eTransferSrcOptimal, vk::PipelineStageFlagBits2::eCopy,
@@ -521,8 +524,40 @@ void Runtime::CopyMip(VideoCore::Image* src, VideoCore::Image* dst, u32 mip, u32
 
 void Runtime::CopyColorAndDepth(VideoCore::Image* src, VideoCore::Image* dst) {
     if (src->info.num_samples == 1 && dst->info.num_samples == 1) {
-        if (instance.IsMaintenance8Supported() ||
-            src->info.props.is_depth == dst->info.props.is_depth) {
+        static const bool shader_depth_copy = std::getenv("BB_NO_SHADER_DEPTH_COPY") == nullptr;
+        const bool can_depth_to_r32f_blit =
+            shader_depth_copy && src->info.props.is_depth && !dst->info.props.is_depth &&
+            (src->info.pixel_format == vk::Format::eD32SfloatS8Uint ||
+             src->info.pixel_format == vk::Format::eD32Sfloat) &&
+            dst->info.pixel_format == vk::Format::eR32Sfloat &&
+            src->info.size == dst->info.size && src->info.size.depth == 1 &&
+            src->info.resources.levels == 1 && dst->info.resources.levels == 1 &&
+            src->info.resources.layers == 1 && dst->info.resources.layers == 1 &&
+            src->info.type == AmdGpu::ImageType::Color2D &&
+            dst->info.type == AmdGpu::ImageType::Color2D &&
+            bool(src->usage_flags & vk::ImageUsageFlagBits::eSampled) &&
+            bool(dst->usage_flags & vk::ImageUsageFlagBits::eColorAttachment);
+        if (can_depth_to_r32f_blit) {
+            SetBackingSamples(dst, 1, false);
+            SetBackingSamples(src, 1);
+            scheduler.EndRendering();
+            const TransferMark mark{*this, "image copy (depth->r32f blit)", *src};
+            bool needs_flush = Transit(src, vk::ImageLayout::eShaderReadOnlyOptimal,
+                                       vk::PipelineStageFlagBits2::eFragmentShader,
+                                       vk::AccessFlagBits2::eShaderRead);
+            needs_flush |= Transit(dst, vk::ImageLayout::eColorAttachmentOptimal,
+                                   vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                                   vk::AccessFlagBits2::eColorAttachmentWrite);
+            if (needs_flush) {
+                FlushBarriers();
+            }
+            blit_helper->CopyDepthToColor(
+                src->info.size.width, src->info.size.height, src->backing->image.image_ci.format,
+                dst->backing->image.image_ci.format, src->GetImage(), dst->GetImage());
+            dst->flags |= (src->flags & VideoCore::ImageFlagBits::GpuModified);
+            dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
+        } else if (instance.IsMaintenance8Supported() ||
+                   src->info.props.is_depth == dst->info.props.is_depth) {
             CopyImage(src, dst);
         } else {
             // Perform depth from/to color copy using the intermediate copy buffer.
@@ -559,6 +594,7 @@ void Runtime::CopyColorAndDepth(VideoCore::Image* src, VideoCore::Image* dst) {
 void Runtime::CopyDepthStencil(VideoCore::Image* src, VideoCore::Image* dst,
                                const VideoCore::SubresourceRange& sub_range) {
     scheduler.EndRendering();
+    const TransferMark mark{*this, "image copy", *src};
 
     bool needs_flush =
         Transit(src, vk::ImageLayout::eTransferSrcOptimal, vk::PipelineStageFlagBits2::eCopy,
