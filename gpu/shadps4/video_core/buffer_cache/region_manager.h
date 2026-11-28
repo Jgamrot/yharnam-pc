@@ -247,7 +247,7 @@ private:
     static constexpr s64 HotMaxPages = 2048;
 
     void CountUses(size_t start_page, size_t end_page) {
-        if (HotMode() != 2) {
+        if (!has_window_faults || HotMode() != 2) {
             return;
         }
         for (size_t page = start_page; page < end_page; ++page) {
@@ -263,6 +263,8 @@ private:
 
     void CountWriteFaults(size_t start_page, size_t end_page) {
         const int hot_mode = HotMode();
+        std::chrono::steady_clock::time_point now{};
+        bool have_now = false;
         for (size_t page = start_page; page < end_page; ++page) {
             if (writeable.Get(page)) {
                 continue; // not protected: no fault
@@ -272,12 +274,17 @@ private:
                 continue;
             }
             if (hot_mode == 2) {
-                const auto now = std::chrono::steady_clock::now();
-                if (now - window_start > HotWindow) {
-                    write_faults.fill(0);
-                    uses.fill(0);
-                    window_start = now;
+                if (!have_now) {
+                    now = std::chrono::steady_clock::now();
+                    have_now = true;
+                    if (now - window_start > HotWindow) {
+                        write_faults.fill(0);
+                        uses.fill(0);
+                        window_start = now;
+                        has_window_faults = false;
+                    }
                 }
+                has_window_faults = true;
                 if (write_faults[page] != 0xff) {
                     ++write_faults[page];
                 }
@@ -328,6 +335,7 @@ private:
     std::array<u8, NUM_PAGES_PER_REGION> write_faults{};
     std::array<u16, NUM_PAGES_PER_REGION> uses{};
     std::chrono::steady_clock::time_point window_start{};
+    bool has_window_faults = false;
     RegionBits hot{};
     u32 num_hot = 0;
     std::chrono::steady_clock::time_point hot_since{};

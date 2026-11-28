@@ -6,6 +6,9 @@
 #include <unordered_map>
 #include <shared_mutex>
 #include <variant>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #include <boost/container/static_vector.hpp>
 #include <tsl/robin_map.h>
 #include "shader_recompiler/profile.h"
@@ -190,7 +193,37 @@ private:
     Shader::Pools pools;
     tsl::robin_map<size_t, std::unique_ptr<Program>> program_cache;
     /// bbport: exclusive for program/permutation insertions, shared for worker lookups.
+    /// On Windows, libc++ std::shared_mutex uses an internal exclusive mutex + CVs; native
+    /// Win32 SRWLOCK allows true lock-free concurrent shared readers across DrawPrep workers.
+#ifdef _WIN32
+    class SrwSharedMutex {
+    public:
+        void lock() noexcept {
+            AcquireSRWLockExclusive(&srw);
+        }
+        bool try_lock() noexcept {
+            return TryAcquireSRWLockExclusive(&srw) != 0;
+        }
+        void unlock() noexcept {
+            ReleaseSRWLockExclusive(&srw);
+        }
+        void lock_shared() noexcept {
+            AcquireSRWLockShared(&srw);
+        }
+        bool try_lock_shared() noexcept {
+            return TryAcquireSRWLockShared(&srw) != 0;
+        }
+        void unlock_shared() noexcept {
+            ReleaseSRWLockShared(&srw);
+        }
+
+    private:
+        SRWLOCK srw = SRWLOCK_INIT;
+    };
+    SrwSharedMutex programs_mutex;
+#else
     std::shared_mutex programs_mutex;
+#endif
     u64 prepared_hits = 0, prepared_misses = 0;
     const PreparedDraw* used_prepared = nullptr;
     tsl::robin_map<ComputePipelineKey, std::unique_ptr<ComputePipeline>> compute_pipelines;

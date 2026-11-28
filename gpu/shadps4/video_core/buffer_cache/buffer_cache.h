@@ -213,6 +213,8 @@ private:
         }
     };
     IntervalList<Backing> resident_ranges;
+    // Direct-mapped cache of known-resident chunk indices (cleared on eviction).
+    std::array<u64, 512> resident_chunk_cache{};
 
     /// bbport: arena memory is made resident in aligned chunks of 2 MiB (or the sparse block
     /// size if larger), each its own allocation, so that RunGarbageCollector can free them.

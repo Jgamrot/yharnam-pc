@@ -163,6 +163,15 @@ struct Info : InfoPersistent {
     /// bbport: user data of this stage as a draw saw it. The GPU command thread refreshes
     /// user_data/flattened_ud_buf for every draw it decodes, while the draw recording thread
     /// (vk_draw_pipe.h) may still work on an earlier draw: that thread installs snapshots here.
+    /// bbport: a V# the GPU command thread read through a user-data pointer (fetch shader tables,
+    /// which the constant engine dumps into a ring of guest memory): the recording thread uses
+    /// this copy, so a later DumpConstRam over the table does not change what an earlier draw binds.
+    struct PointerRead {
+        u8 ptr_index;
+        u8 dword_offset;
+        u16 pad;
+        u32 words[4];
+    };
     struct UdSnapshot {
         const Info* info;
         const u32* user_data;
@@ -170,34 +179,75 @@ struct Info : InfoPersistent {
         const u32* flat;
         u32 flat_size;
         VAddr pgm_base;
+        const PointerRead* pointer_reads;
+        u32 num_pointer_reads;
     };
     static constexpr u32 MaxUdSnapshots = 6;
-    static inline thread_local UdSnapshot ud_snapshots[MaxUdSnapshots];
-    static inline thread_local u32 num_ud_snapshots = 0;
+    // bbport: single trivial-init thread_local state avoids per-call static-init guards and
+    // caches the last matched stage pointer (BindTextures/BindBuffers/BindSamplers hit the
+    // exact same stage 10-20 times in a row on bb:DrawRec).
+    struct UdSnapshotState {
+        u32 count;
+        const Info* last_info;
+        const UdSnapshot* last_snap;
+        const Info* infos[MaxUdSnapshots];
+        UdSnapshot snapshots[MaxUdSnapshots];
+    };
+    static UdSnapshotState& UdState() noexcept {
+        thread_local UdSnapshotState state{};
+        return state;
+    }
+    static UdSnapshot* UdSnapshots() noexcept {
+        return UdState().snapshots;
+    }
+    static u32& NumUdSnapshots() noexcept {
+        return UdState().count;
+    }
+    static void SetUdSnapshot(u32 index, const UdSnapshot& snap) noexcept {
+        auto& st = UdState();
+        st.infos[index] = snap.info;
+        st.snapshots[index] = snap;
+    }
+    static void SetNumUdSnapshots(u32 count) noexcept {
+        auto& st = UdState();
+        st.count = count;
+        st.last_info = nullptr;
+        st.last_snap = nullptr;
+    }
 
     const UdSnapshot* Snapshot() const noexcept {
-        for (u32 i = 0; i < num_ud_snapshots; ++i) {
-            if (ud_snapshots[i].info == this) {
-                return &ud_snapshots[i];
+        auto& st = UdState();
+        const u32 count = st.count;
+        if (count == 0) {
+            return nullptr;
+        }
+        if (st.last_info == this) [[likely]] {
+            return st.last_snap;
+        }
+        for (u32 i = 0; i < count; ++i) {
+            if (st.infos[i] == this) {
+                st.last_info = this;
+                st.last_snap = &st.snapshots[i];
+                return st.last_snap;
             }
         }
         return nullptr;
     }
     std::span<const u32> UserData() const noexcept {
-        if (const auto* snapshot = Snapshot()) [[unlikely]] {
+        if (const auto* snapshot = Snapshot()) {
             return {snapshot->user_data, snapshot->user_data_size};
         }
         return user_data;
     }
     std::span<const u32> FlatUserData() const noexcept {
-        if (const auto* snapshot = Snapshot()) [[unlikely]] {
+        if (const auto* snapshot = Snapshot()) {
             return {snapshot->flat, snapshot->flat_size};
         }
         return flattened_ud_buf;
     }
 
     VAddr ProgramBase() const noexcept {
-        if (const auto* snapshot = Snapshot()) [[unlikely]] {
+        if (const auto* snapshot = Snapshot()) {
             return snapshot->pgm_base;
         }
         return pgm_base;
@@ -222,6 +272,18 @@ struct Info : InfoPersistent {
     template <typename T>
     T ReadUdReg(u32 ptr_index, u32 dword_offset) const noexcept {
         T data;
+        if constexpr (sizeof(T) <= sizeof(PointerRead::words)) {
+            if (const auto* snapshot = Snapshot(); snapshot && snapshot->num_pointer_reads)
+                [[unlikely]] {
+                for (u32 i = 0; i < snapshot->num_pointer_reads; ++i) {
+                    const auto& read = snapshot->pointer_reads[i];
+                    if (read.ptr_index == ptr_index && read.dword_offset == dword_offset) {
+                        std::memcpy(&data, read.words, sizeof(T));
+                        return data;
+                    }
+                }
+            }
+        }
         const auto ud = UserData();
         const u32* base = ud.data();
         // bbport: an unbound descriptor table must reach the existing empty-sharp handling.
