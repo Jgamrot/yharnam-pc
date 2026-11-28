@@ -479,11 +479,23 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
             break;
         }
         case PM4ItOpcode::DumpConstRam: {
-            // bbport: earlier draws on the recording thread may still read constants here.
-            if (rasterizer) {
-                rasterizer->DrainDrawPipe(Vulkan::DrawPipe::ReasonConstRam);
-            }
+            // bbport: earlier draws on the recording thread carry vertex V#s read through user-data
+            // pointers (Info::PointerRead) and all other sharps in their flattened user data, plus
+            // small constant buffers in constant_ring: a dump does not need to wait for Stage B
+            // unless a live resource read ever overlaps dumped bytes (BbStats::CheckCeConflict).
+            static const bool no_drain = [] {
+                const char* env = std::getenv("BB_PIPE_CE_NODRAIN");
+                return !(env && env[0] == '0');
+            }();
             const auto* dump_const = reinterpret_cast<const PM4DumpConstRam*>(header);
+            if (rasterizer) {
+                if (!no_drain || BbStats::ce_dump_conflict.load(std::memory_order_relaxed)) {
+                    rasterizer->DrainDrawPipe(Vulkan::DrawPipe::ReasonConstRam);
+                } else {
+                    rasterizer->WaitQueuedMemoryWrites();
+                    BbStats::NoteCeDump(dump_const->Address<u64>(), dump_const->Size());
+                }
+            }
             memcpy(dump_const->Address<void*>(),
                    cblock.constants_heap.data() + dump_const->Offset(), dump_const->Size());
             break;
@@ -839,7 +851,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     // may still be queued on the draw recording thread).
                     if (rasterizer) {
                         rasterizer->RunInOrder(&SignalFlip, header, sizeof(u32),
-                                               BbToggle::PipelinedMemoryWrites);
+                                               BbToggle::PipelinedMemoryWrites, false);
                     } else {
                         Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxFlip);
                     }
@@ -1224,10 +1236,11 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 if (dma_data->dst_addr_lo == 0x3022C || !rasterizer) {
                     break;
                 }
+                const bool dst_is_mem = (dma_data->dst_sel == DmaDataDst::Memory ||
+                                         dma_data->dst_sel == DmaDataDst::MemoryUsingL2);
                 if (rasterizer->RunInOrder(&RunDmaData, dma_data, sizeof(PM4DmaData),
-                                           BbToggle::PipelinedMemoryWrites) &&
-                    (dma_data->dst_sel == DmaDataDst::Memory ||
-                     dma_data->dst_sel == DmaDataDst::MemoryUsingL2)) {
+                                           BbToggle::PipelinedMemoryWrites, dst_is_mem) &&
+                    dst_is_mem) {
                     rasterizer->NotePendingGpuWrite(dma_data->DstAddress<VAddr>(),
                                                     dma_data->NumBytes());
                 }

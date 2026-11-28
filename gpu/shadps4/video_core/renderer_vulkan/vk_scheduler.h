@@ -184,14 +184,29 @@ struct DynamicState {
     template <typename Emit>
     void CommitWith(bool depth_bounds_supported, bool color_write_mask_supported,
                     bool feedback_loop_supported, Emit&& emit) {
+        static_assert(sizeof(dirty_state) == sizeof(u32));
+        u32 any_dirty = 0;
+        std::memcpy(&any_dirty, &dirty_state, sizeof(u32));
+        constexpr u32 kAllDirtyBits = (1u << 26) - 1u;
+        if ((any_dirty & kAllDirtyBits) == 0) [[likely]] {
+            return;
+        }
         using Face = vk::StencilFaceFlagBits;
         if (dirty_state.viewports) {
             dirty_state.viewports = false;
-            emit([v = viewports](vk::CommandBuffer c) { c.setViewportWithCount(v); });
+            if (viewports.size() == 1) [[likely]] {
+                emit([v = viewports[0]](vk::CommandBuffer c) { c.setViewportWithCount(v); });
+            } else {
+                emit([v = viewports](vk::CommandBuffer c) { c.setViewportWithCount(v); });
+            }
         }
         if (dirty_state.scissors) {
             dirty_state.scissors = false;
-            emit([v = scissors](vk::CommandBuffer c) { c.setScissorWithCount(v); });
+            if (scissors.size() == 1) [[likely]] {
+                emit([v = scissors[0]](vk::CommandBuffer c) { c.setScissorWithCount(v); });
+            } else {
+                emit([v = scissors](vk::CommandBuffer c) { c.setScissorWithCount(v); });
+            }
         }
         if (dirty_state.depth_test_enabled) {
             dirty_state.depth_test_enabled = false;
@@ -400,14 +415,28 @@ struct DynamicState {
     }
 
     void SetViewports(const Viewports& viewports_) {
-        if (!std::ranges::equal(viewports, viewports_)) {
+        const size_t n = viewports_.size();
+        bool same = (viewports.size() == n);
+        if (same) {
+            const auto* a = viewports.data();
+            const auto* b = viewports_.data();
+            for (size_t i = 0; i < n; ++i) {
+                if (!(a[i] == b[i])) {
+                    same = false;
+                    break;
+                }
+            }
+        }
+        if (!same) {
             viewports = viewports_;
             dirty_state.viewports = true;
         }
     }
 
     void SetScissors(const Scissors& scissors_) {
-        if (!std::ranges::equal(scissors, scissors_)) {
+        const size_t n = scissors_.size();
+        if (scissors.size() != n ||
+            (n != 0 && std::memcmp(scissors.data(), scissors_.data(), n * sizeof(vk::Rect2D)) != 0)) {
             scissors = scissors_;
             dirty_state.scissors = true;
         }
@@ -615,10 +644,9 @@ public:
     }
 
     void Execute(vk::CommandBuffer cmdbuf) {
-        for (CommandBase* command = first; command;) {
-            CommandBase* const next = command->next;
-            command->Execute(cmdbuf);
-            command->~CommandBase();
+        for (CommandHeader* command = first; command;) {
+            CommandHeader* const next = command->next;
+            command->exec(command, cmdbuf);
             command = next;
         }
         first = last = nullptr;
@@ -644,25 +672,34 @@ private:
         }
     }
 
-    struct CommandBase {
-        virtual ~CommandBase() = default;
-        virtual void Execute(vk::CommandBuffer cmdbuf) = 0;
-        CommandBase* next{};
+    // Single direct function pointer per command (no vtable indirection, no virtual destructor
+    // dispatch; non-trivial lambdas are destroyed inline right after execution).
+    struct CommandHeader {
+        void (*exec)(CommandHeader*, vk::CommandBuffer);
+        CommandHeader* next{};
     };
     template <typename Func>
-    struct TypedCommand final : CommandBase {
-        explicit TypedCommand(Func&& func_) : func{std::move(func_)} {}
-        explicit TypedCommand(const Func& func_) : func{func_} {}
-        void Execute(vk::CommandBuffer cmdbuf) override {
-            func(cmdbuf);
+    struct TypedCommand final : CommandHeader {
+        explicit TypedCommand(Func&& func_) : func{std::move(func_)} {
+            exec = &Invoke;
+        }
+        explicit TypedCommand(const Func& func_) : func{func_} {
+            exec = &Invoke;
+        }
+        static void Invoke(CommandHeader* base, vk::CommandBuffer cmdbuf) {
+            auto* self = static_cast<TypedCommand*>(base);
+            self->func(cmdbuf);
+            if constexpr (!std::is_trivially_destructible_v<Func>) {
+                self->func.~Func();
+            }
         }
         Func func;
     };
 
     alignas(64) std::byte storage[Capacity];
     size_t used = 0;
-    CommandBase* first{};
-    CommandBase* last{};
+    CommandHeader* first{};
+    CommandHeader* last{};
 };
 
 class Scheduler {
@@ -801,6 +838,15 @@ public:
         return {dst, data.size()};
     }
 
+    /// Allocates uninitialized storage in the current chunk after ReserveRecordData() ensured space.
+    template <typename T>
+    T* AllocateRecordArray(size_t count) {
+        if (count == 0) {
+            return nullptr;
+        }
+        return static_cast<T*>(record_chunk->Allocate(count * sizeof(T), alignof(T)));
+    }
+
     /// Hands recorded commands to the recording thread. Called at points where no caller holds
     /// the raw command buffer (end of draws and dispatches); small batches are kept.
     void KickRecording(bool force = false);
@@ -926,11 +972,13 @@ private:
     std::unique_ptr<RecordChunk> record_chunk;
     std::vector<std::unique_ptr<RecordChunk>> full_chunks;
     std::mutex recorder_mutex;
-    std::condition_variable_any recorder_cv;
-    std::condition_variable_any recorder_idle_cv;
+    std::condition_variable recorder_cv;
+    std::condition_variable recorder_idle_cv;
     std::deque<std::unique_ptr<RecordChunk>> recorder_queue;
     std::vector<std::unique_ptr<RecordChunk>> free_chunks;
     bool recorder_busy = false;
+    bool recorder_stop = false;
+    bool recorder_sync_waiting = false;
     std::atomic<size_t> queued_chunks{0}; ///< recorder_queue.size() for lock-free polling
     bool recorder_sleeping = false; ///< waiting on recorder_cv (guarded by recorder_mutex)
     bool direct_mode = false; ///< the command buffer is recorded on the caller's thread

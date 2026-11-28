@@ -102,7 +102,9 @@ public:
     using OrderedTask = void (*)(Rasterizer& rasterizer, const u8* data);
     /// Returns true when the task was handed to the recording thread (not run yet).
     bool RunInOrder(OrderedTask task, const void* data, u32 size,
-                    u64 toggle = BbToggle::PipelinedTasks);
+                    u64 toggle = BbToggle::PipelinedTasks, bool writes_guest_memory = true);
+    /// Stage A: waits until any earlier queued PipelinedMemoryWrites task has run on stage B.
+    void WaitQueuedMemoryWrites();
     /// Stage A: the draw pipe position after the last handed-over packet, and whether the
     /// recording thread has run everything before a position.
     [[nodiscard]] u64 DrawPipeHead() const {
@@ -206,6 +208,26 @@ private:
     void UpdatePrimitiveState(bool is_indexed) const;
     void UpdateRasterizationState() const;
     void UpdateColorBlendingState(const GraphicsPipeline* pipeline) const;
+
+    /// bbport: snapshot of the register slices the five Update*State() functions read and the
+    /// members they depend on. Equal inputs keep the exact same DynamicState values (nothing
+    /// outside Update*State writes them), so all five Update* calls are skipped; CommitWith runs
+    /// every draw. BB_DYN_MEMO=0 turns it off.
+    struct DynMemo {
+        static constexpr std::array<std::pair<u32, u32>, 9> Ranges{{
+            {0xA000, 20}, {0xA080, 52}, {0xA103, 108}, {0xA200, 7}, {0xA282, 1},
+            {0xA292, 1}, {0xA2A5, 1}, {0xA2DF, 5}, {0xC242, 1}}};
+        static constexpr u32 Words = 196;
+        bool valid = false;
+        ColorWriteMasks write_masks{};
+        bool is_indexed = false;
+        bool feedback_loop = false;
+        std::array<float, 2> jitter{};
+        std::array<float, 2> scale{};
+        std::array<u32, Words> words{};
+    };
+    mutable DynMemo dyn_memo;
+    mutable u64 dyn_memo_hits = 0, dyn_memo_misses = 0;
 
     bool FilterDraw();
     bool FilterDrawPasses() const;
@@ -325,6 +347,7 @@ private:
     Core::MemoryManager* memory;
     boost::icl::interval_set<VAddr> mapped_ranges;
     Common::SharedFirstMutex mapped_ranges_mutex;
+    std::atomic<u64> mapped_ranges_generation{0};
     PipelineCache pipeline_cache;
     std::unique_ptr<DrawPreparation> draw_prep;
     std::unique_ptr<class IndirectGuard> indirect_guard; ///< bbport: indirect dispatch check (lazily)
@@ -521,6 +544,7 @@ private:
     std::unique_ptr<ConstantRing> constant_ring;
     /// Submissions (prepared draws) kept alive until stage B reaches the position.
     std::deque<std::pair<u64, std::shared_ptr<const void>>> pipe_keepalive;
+    u64 last_memory_task = 0;
     std::unique_ptr<DrawPipe> draw_pipe;
 };
 

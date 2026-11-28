@@ -51,9 +51,11 @@ u32 DefaultWorkerCount() {
     if (const char* env = std::getenv("BB_PREP_WORKERS")) {
         return static_cast<u32>(std::clamp(std::atoi(env), 0, 16));
     }
-    // Workers are SCHED_IDLE and claim whole buffers, so more of them only use more idle
-    // cores: half the hardware threads (Steam Deck 4, 16-thread desktop 8).
-    return std::clamp<u32>(BbThreads::Available() / 2, 1, 8);
+    // Workers are SCHED_IDLE and claim whole buffers. On <= 8 logical threads (4C/8T),
+    // cap at 2 workers so DrawPrep avoids competing with DrawRec/GpuCommandProcessor/VkRecorder
+    // and the guest main thread for physical cores and L3 cache.
+    const u32 avail = BbThreads::Available();
+    return avail <= 8 ? std::clamp<u32>(avail / 4, 1, 2) : std::clamp<u32>(avail / 2, 1, 8);
 }
 
 /// Flattened user data of one submission: chunks never move, so the GPU thread can read a

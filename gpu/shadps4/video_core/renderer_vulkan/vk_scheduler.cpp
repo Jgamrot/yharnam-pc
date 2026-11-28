@@ -46,6 +46,10 @@ Scheduler::Scheduler(const Instance& instance, bool threaded_recording)
 Scheduler::~Scheduler() {
     if (recorder_thread.joinable()) {
         SyncRecording();
+        {
+            std::scoped_lock lk{recorder_mutex};
+            recorder_stop = true;
+        }
         recorder_thread.request_stop();
         recorder_cv.notify_all();
         recorder_thread.join();
@@ -65,69 +69,100 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
     is_rendering = true;
     render_state = new_state;
 
-    std::array<vk::RenderingAttachmentInfo, 8> color_attachments;
-    for (u32 i = 0; i < render_state.num_color_attachments; ++i) {
-        const auto& cb = render_state.color_attachments[i];
-        color_attachments[i] = vk::RenderingAttachmentInfo{
-            .imageView = cb.image_view,
-            .imageLayout = cb.image_layout,
-            .loadOp = cb.is_clear && !resume ? vk::AttachmentLoadOp::eClear
-                                             : vk::AttachmentLoadOp::eLoad,
-            .storeOp = vk::AttachmentStoreOp::eStore,
-            .clearValue = vk::ClearValue{.color = vk::ClearColorValue{.uint32 = cb.clear_value}},
-        };
-    }
-
+    const u32 num_color = render_state.num_color_attachments;
     const auto& db = render_state.depth_stencil_attachment;
-    const vk::RenderingAttachmentInfo depth_attachment = {
-        .imageView = db.image_view,
-        .imageLayout = db.image_layout,
-        .loadOp = db.depth_clear && !resume ? vk::AttachmentLoadOp::eClear
-                                            : vk::AttachmentLoadOp::eLoad,
-        .storeOp = vk::AttachmentStoreOp::eStore,
-        .clearValue =
-            vk::ClearValue{.depthStencil = vk::ClearDepthStencilValue{.depth = std::bit_cast<float>(
-                                                                          db.clear_value[0])}},
+    const auto fill_color = [&](vk::RenderingAttachmentInfo* dst) {
+        for (u32 i = 0; i < num_color; ++i) {
+            const auto& cb = render_state.color_attachments[i];
+            dst[i] = vk::RenderingAttachmentInfo{
+                .imageView = cb.image_view,
+                .imageLayout = cb.image_layout,
+                .loadOp = cb.is_clear && !resume ? vk::AttachmentLoadOp::eClear
+                                                 : vk::AttachmentLoadOp::eLoad,
+                .storeOp = vk::AttachmentStoreOp::eStore,
+                .clearValue = vk::ClearValue{.color = vk::ClearColorValue{.uint32 = cb.clear_value}},
+            };
+        }
     };
-    const vk::RenderingAttachmentInfo stencil_attachment = {
-        .imageView = db.image_view,
-        .imageLayout = db.image_layout,
-        .loadOp = db.stencil_clear && !resume ? vk::AttachmentLoadOp::eClear
-                                              : vk::AttachmentLoadOp::eLoad,
-        .storeOp = vk::AttachmentStoreOp::eStore,
-        .clearValue = vk::ClearValue{.depthStencil =
-                                         vk::ClearDepthStencilValue{.stencil = db.clear_value[1]}},
+    const auto make_depth = [&]() -> vk::RenderingAttachmentInfo {
+        return {
+            .imageView = db.image_view,
+            .imageLayout = db.image_layout,
+            .loadOp = db.depth_clear && !resume ? vk::AttachmentLoadOp::eClear
+                                                : vk::AttachmentLoadOp::eLoad,
+            .storeOp = vk::AttachmentStoreOp::eStore,
+            .clearValue = vk::ClearValue{
+                .depthStencil =
+                    vk::ClearDepthStencilValue{.depth = std::bit_cast<float>(db.clear_value[0])}},
+        };
+    };
+    const auto make_stencil = [&]() -> vk::RenderingAttachmentInfo {
+        return {
+            .imageView = db.image_view,
+            .imageLayout = db.image_layout,
+            .loadOp = db.stencil_clear && !resume ? vk::AttachmentLoadOp::eClear
+                                                  : vk::AttachmentLoadOp::eLoad,
+            .storeOp = vk::AttachmentStoreOp::eStore,
+            .clearValue = vk::ClearValue{
+                .depthStencil = vk::ClearDepthStencilValue{.stencil = db.clear_value[1]}},
+        };
     };
 
-    const vk::RenderingInfo rendering_info = {
-        .renderArea =
-            {
-                .offset = {0, 0},
-                .extent = {render_state.width, render_state.height},
-            },
-        .layerCount = render_state.num_layers,
-        .colorAttachmentCount = render_state.num_color_attachments,
-        .pColorAttachments = color_attachments.data(),
-        .pDepthAttachment = db.has_depth ? &depth_attachment : nullptr,
-        .pStencilAttachment = db.has_stencil ? &stencil_attachment : nullptr,
-    };
-
-    if (!recording_threaded) {
+    if (!IsRecordingDeferred()) {
+        std::array<vk::RenderingAttachmentInfo, 8> color_attachments;
+        fill_color(color_attachments.data());
+        vk::RenderingAttachmentInfo depth_attachment{};
+        vk::RenderingAttachmentInfo stencil_attachment{};
+        if (db.has_depth) {
+            depth_attachment = make_depth();
+        }
+        if (db.has_stencil) {
+            stencil_attachment = make_stencil();
+        }
+        const vk::RenderingInfo rendering_info = {
+            .renderArea = {.offset = {0, 0}, .extent = {render_state.width, render_state.height}},
+            .layerCount = render_state.num_layers,
+            .colorAttachmentCount = num_color,
+            .pColorAttachments = num_color ? color_attachments.data() : nullptr,
+            .pDepthAttachment = db.has_depth ? &depth_attachment : nullptr,
+            .pStencilAttachment = db.has_stencil ? &stencil_attachment : nullptr,
+        };
         current_cmdbuf.beginRendering(rendering_info);
         return;
     }
-    // The attachment infos live on this stack frame: the recorded closure keeps copies.
-    Record([info = rendering_info, color_attachments, depth_attachment,
-            stencil_attachment](vk::CommandBuffer cmdbuf) mutable {
-        info.pColorAttachments = color_attachments.data();
-        if (info.pDepthAttachment) {
-            info.pDepthAttachment = &depth_attachment;
-        }
-        if (info.pStencilAttachment) {
-            info.pStencilAttachment = &stencil_attachment;
-        }
-        cmdbuf.beginRendering(info);
-    });
+
+    // bbport: allocate only active attachment infos in the recording chunk instead of capturing
+    // all 8 color + depth + stencil structs (792 bytes) by value on every render pass.
+    const u32 total_attachments = num_color + u32(db.has_depth) + u32(db.has_stencil);
+    ReserveRecordData(total_attachments * sizeof(vk::RenderingAttachmentInfo) +
+                      sizeof(vk::RenderingInfo) + 64);
+    auto* att_dst = AllocateRecordArray<vk::RenderingAttachmentInfo>(total_attachments);
+    vk::RenderingAttachmentInfo* p_color = nullptr;
+    vk::RenderingAttachmentInfo* p_depth = nullptr;
+    vk::RenderingAttachmentInfo* p_stencil = nullptr;
+    u32 cursor = 0;
+    if (num_color) {
+        p_color = att_dst + cursor;
+        fill_color(p_color);
+        cursor += num_color;
+    }
+    if (db.has_depth) {
+        p_depth = att_dst + cursor++;
+        *p_depth = make_depth();
+    }
+    if (db.has_stencil) {
+        p_stencil = att_dst + cursor++;
+        *p_stencil = make_stencil();
+    }
+    const vk::RenderingInfo rendering_info = {
+        .renderArea = {.offset = {0, 0}, .extent = {render_state.width, render_state.height}},
+        .layerCount = render_state.num_layers,
+        .colorAttachmentCount = num_color,
+        .pColorAttachments = p_color,
+        .pDepthAttachment = p_depth,
+        .pStencilAttachment = p_stencil,
+    };
+    Record([info = rendering_info](vk::CommandBuffer cmdbuf) { cmdbuf.beginRendering(info); });
 }
 
 void Scheduler::EndRendering() {
@@ -275,32 +310,40 @@ void Scheduler::SyncRecording() {
     KickRecording(true);
     BbStats::WaitTimer timer{BbStats::sync_recording_ns};
     std::unique_lock lk{recorder_mutex};
-    recorder_idle_cv.wait(lk, [this] { return recorder_queue.empty() && !recorder_busy; });
+    if (!recorder_queue.empty() || recorder_busy) {
+        recorder_sync_waiting = true;
+        recorder_idle_cv.wait(lk, [this] { return recorder_queue.empty() && !recorder_busy; });
+        recorder_sync_waiting = false;
+    }
 }
 
 void Scheduler::RecorderThread(std::stop_token stoken) {
     Common::SetCurrentThreadName("bb:VkRecorder");
-    while (true) {
-        // Spin briefly before sleeping: the next chunk usually follows within microseconds,
-        // and a sleeping recorder costs the GPU thread a wake-up syscall per kick. With few
-        // hardware threads (Steam Deck: 8) the spin would take time from guest threads.
-        static const auto spin_time = std::chrono::microseconds(
-            BbThreads::Available() >= 12 ? 200 : 20);
-        const auto spin_until = std::chrono::steady_clock::now() + spin_time;
-        for (u32 spins = 1; queued_chunks.load(std::memory_order_acquire) == 0; ++spins) {
-            __builtin_ia32_pause();
-            // The clock is read every 256 pauses, not per iteration.
-            if (!(spins & 255) &&
-                (stoken.stop_requested() || std::chrono::steady_clock::now() >= spin_until)) {
-                break;
-            }
+    static const auto spin_time = std::chrono::microseconds([] {
+        if (const char* env = std::getenv("BB_VK_SPIN_US")) {
+            return std::max(0, std::atoi(env));
         }
-        std::unique_ptr<RecordChunk> chunk;
-        {
+        return BbThreads::Available() >= 12 ? 200 : 20;
+    }());
+    std::unique_ptr<RecordChunk> chunk;
+    while (true) {
+        if (!chunk) {
+            if (queued_chunks.load(std::memory_order_acquire) == 0) {
+                const auto spin_until = std::chrono::steady_clock::now() + spin_time;
+                for (u32 spins = 1; queued_chunks.load(std::memory_order_acquire) == 0; ++spins) {
+                    __builtin_ia32_pause();
+                    if (!(spins & 255) &&
+                        (stoken.stop_requested() || std::chrono::steady_clock::now() >= spin_until)) {
+                        break;
+                    }
+                }
+            }
             std::unique_lock lk{recorder_mutex};
-            recorder_sleeping = true;
-            recorder_cv.wait(lk, stoken, [this] { return !recorder_queue.empty(); });
-            recorder_sleeping = false;
+            if (recorder_queue.empty() && !recorder_stop) {
+                recorder_sleeping = true;
+                recorder_cv.wait(lk, [this] { return !recorder_queue.empty() || recorder_stop; });
+                recorder_sleeping = false;
+            }
             if (recorder_queue.empty()) {
                 return; // stop requested
             }
@@ -314,8 +357,14 @@ void Scheduler::RecorderThread(std::stop_token stoken) {
         {
             std::scoped_lock lk{recorder_mutex};
             free_chunks.push_back(std::move(chunk));
+            if (!recorder_queue.empty()) {
+                chunk = std::move(recorder_queue.front());
+                recorder_queue.pop_front();
+                queued_chunks.store(recorder_queue.size(), std::memory_order_release);
+                continue;
+            }
             recorder_busy = false;
-            if (recorder_queue.empty()) {
+            if (recorder_sync_waiting) {
                 recorder_idle_cv.notify_all();
             }
         }
@@ -419,6 +468,7 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     }
 
     EndRendering();
+    BbCopy::FlushBatch();
     if (auto* profiler = GpuProfiler::Get(); profiler && profiler->Records(this)) {
         // Until the next submission's first timestamp: mostly the GPU waiting for it.
         profiler->Mark(0x5B317ull, [] { return std::string{"(between submissions: GPU idle)"}; });

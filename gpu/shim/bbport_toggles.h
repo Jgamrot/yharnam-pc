@@ -5,6 +5,7 @@
 #include <csetjmp>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #ifdef _WIN32
 // bbport (Windows): no signals. The loader's exception handler resumes the faulting thread
@@ -76,17 +77,17 @@ enum : std::uint64_t {
 /// pages, and a fault waits for the GPU command thread: the draw recording and copy threads,
 /// which that thread itself waits for, then deadlocked on the first frame (a black screen,
 /// Jgamrot/bloodborne_pc#2). With them off their work runs on the GPU thread, as in shadPS4.
+inline const std::uint64_t forced_off = [] {
+    const char* readbacks = std::getenv("BB_READBACKS");
+    return readbacks && std::atoi(readbacks) == 2
+               ? std::uint64_t(ThreadedRecording | ParallelCopies | PoolSmallCopies)
+               : std::uint64_t(0);
+}();
 inline std::uint64_t ForcedOff() {
-    static const std::uint64_t mask = [] {
-        const char* readbacks = std::getenv("BB_READBACKS");
-        return readbacks && std::atoi(readbacks) == 2
-                   ? std::uint64_t(ThreadedRecording | ParallelCopies | PoolSmallCopies)
-                   : std::uint64_t(0);
-    }();
-    return mask;
+    return forced_off;
 }
 inline bool Disabled(std::uint64_t bit) {
-    return ((__atomic_load_n(&runtime_disabled_optimizations, __ATOMIC_RELAXED) | ForcedOff()) &
+    return ((__atomic_load_n(&runtime_disabled_optimizations, __ATOMIC_RELAXED) | forced_off) &
             bit) != 0;
 }
 } // namespace BbToggle
@@ -101,6 +102,21 @@ inline std::atomic<std::uint64_t> image_upload_bytes{0};
 inline std::atomic<std::uint64_t> buffer_upload_bytes{0};
 inline std::atomic<int> gpu_thread_clock{-1}; ///< clockid_t of the GPU command thread
 inline std::atomic<std::uint64_t> draws{0}, dispatches{0}, submissions{0};
+/// BB_PIPE_CE_NODRAIN: exact guest bytes written by constant-RAM dumps (16-byte blocks,
+/// gpu_byte_map.h) and whether any resource read live by Stage B ever overlapped them;
+/// if one does, dumps fall back to draining the draw pipe. Defined in buffer_cache.cpp.
+inline std::atomic<bool> ce_dump_conflict{false};
+void NoteCeDump(std::uint64_t addr, std::uint64_t size);
+bool CeDumpOverlaps(std::uint64_t addr, std::uint64_t size);
+inline void CheckCeConflict(std::uint64_t addr, std::uint64_t size, const char* what) {
+    if (!ce_dump_conflict.load(std::memory_order_relaxed) && CeDumpOverlaps(addr, size) &&
+        !ce_dump_conflict.exchange(true)) {
+        std::printf("Draw pipe: %s at %llx (%llu bytes) overlaps constant-RAM dump data: dumps "
+                    "drain the pipe from now on\n",
+                    what, static_cast<unsigned long long>(addr),
+                    static_cast<unsigned long long>(size));
+    }
+}
 /// Frames the GPU command thread has started (display pass), for per-frame diagnostics.
 inline std::atomic<std::uint64_t> gpu_frames{0};
 /// Wall time spent in operations suspected of stalls (ns, all threads).

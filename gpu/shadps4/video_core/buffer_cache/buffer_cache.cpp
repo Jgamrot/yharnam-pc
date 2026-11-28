@@ -19,6 +19,7 @@
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/buffer_cache.h"
+#include "video_core/buffer_cache/gpu_byte_map.h"
 #include "video_core/buffer_cache/memory_tracker.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -176,7 +177,11 @@ void BufferCache::SmallGuestCopy(const BbCopy::Item& item) {
 void BufferCache::ExtendWriteFault(VAddr device_addr) {
     static const u64 window = [] {
         const char* env = std::getenv("BB_FAULT_WINDOW");
+#ifdef _WIN32
+        const u64 kib = env ? std::strtoull(env, nullptr, 10) : 64;
+#else
         const u64 kib = env ? std::strtoull(env, nullptr, 10) : 256;
+#endif
         return std::bit_ceil(std::clamp<u64>(kib, 4, 1024)) * 1024;
     }();
     if (window <= TRACKER_BYTES_PER_PAGE || BbToggle::Disabled(BbToggle::FaultWindow)) {
@@ -335,6 +340,7 @@ void PrintBufferStats() {
 
 std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 size,
                                                         bool is_written, bool is_texel_buffer) {
+    BbStats::CheckCeConflict(device_addr, size, "a buffer binding");
     const bool stats = BufferStatsEnabled();
     if (stats) {
         PrintBufferStats();
@@ -409,7 +415,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr device_add
             if (staging.size < Chunk) {
                 SmallGuestCopy(item);
             } else {
-                BbCopy::Async([item] { item.run(item); });
+                BbCopy::AsyncItem(item);
             }
         }
         return {staging.buffer, staging.offset};
@@ -620,6 +626,16 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
     for (u64 chunk = first_chunk; chunk <= last_chunk; ++chunk) {
         chunk_last_use[chunk] = now;
     }
+    if (first_chunk == last_chunk) {
+        if (resident_chunk_cache[first_chunk & 511] == first_chunk + 1) [[likely]] {
+            return;
+        }
+    } else if (last_chunk == first_chunk + 1) {
+        if (resident_chunk_cache[first_chunk & 511] == first_chunk + 1 &&
+            resident_chunk_cache[last_chunk & 511] == last_chunk + 1) [[likely]] {
+            return;
+        }
+    }
     first_block = first_chunk << blocks_per_chunk_shift;
     last_block = ((last_chunk + 1) << blocks_per_chunk_shift) - 1;
 
@@ -631,6 +647,10 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
     });
 
     if (bind_ranges.Empty()) {
+        resident_chunk_cache[first_chunk & 511] = first_chunk + 1;
+        if (last_chunk == first_chunk + 1) {
+            resident_chunk_cache[last_chunk & 511] = last_chunk + 1;
+        }
         return;
     }
     BbStats::Timer timer{BbStats::t_resident};
@@ -958,6 +978,7 @@ void BufferCache::RunGarbageCollector(u64 used_memory, u64 pressure_memory, u64 
         const u64 first_block = chunk << blocks_per_chunk_shift;
         const u64 end_block = (chunk + 1) << blocks_per_chunk_shift;
         resident_ranges.Subtract(first_block, end_block);
+        resident_chunk_cache[chunk & 511] = 0;
         // Unbound before the next submission; the next use binds new memory and uploads again.
         for (const Buffer* bound_arena : chunk_arenas.at(chunk)) {
             auto& binds = BindsForArena(bound_arena)->binds;
@@ -1012,3 +1033,20 @@ void BufferCache::RunGarbageCollector(u64 used_memory, u64 pressure_memory, u64 
 }
 
 } // namespace VideoCore
+
+namespace BbStats {
+namespace {
+VideoCore::GpuByteMap& CeDumpMap() {
+    static VideoCore::GpuByteMap map;
+    return map;
+}
+std::atomic<bool> ce_dumps_seen{false};
+} // namespace
+void NoteCeDump(std::uint64_t addr, std::uint64_t size) {
+    CeDumpMap().Mark(addr, size);
+    ce_dumps_seen.store(true, std::memory_order_relaxed);
+}
+bool CeDumpOverlaps(std::uint64_t addr, std::uint64_t size) {
+    return ce_dumps_seen.load(std::memory_order_relaxed) && CeDumpMap().Any(addr, size);
+}
+} // namespace BbStats

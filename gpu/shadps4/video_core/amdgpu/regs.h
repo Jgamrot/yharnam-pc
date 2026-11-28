@@ -4,7 +4,8 @@
 #pragma once
 
 #include <algorithm>
-#include <bitset>
+#include <array>
+#include <bit>
 #include <cstring>
 #include <vector>
 #include "video_core/amdgpu/regs_color.h"
@@ -199,7 +200,10 @@ union Regs {
 struct RegDirty {
     static constexpr u32 BlockWords = 32;
     static constexpr u32 NumBlocks = Regs::NumRegs / BlockWords;
-    std::bitset<NumBlocks> blocks;
+    static constexpr u32 NumWords = (NumBlocks + 63) / 64;
+    static_assert(NumWords <= 64, "word_mask requires at most 64 u64 words");
+    u64 word_mask = 0;
+    std::array<u64, NumWords> words{};
     bool reset = false; ///< ClearState: defaults, then only the blocks marked after it
 
     void Mark(u32 word, u32 count) {
@@ -208,7 +212,9 @@ struct RegDirty {
         }
         const u32 last = std::min(word + count, Regs::NumRegs) - 1;
         for (u32 block = word / BlockWords; block <= last / BlockWords; ++block) {
-            blocks.set(block);
+            const u32 w = block >> 6;
+            words[w] |= u64{1} << (block & 63);
+            word_mask |= u64{1} << w;
         }
     }
     template <typename T>
@@ -217,8 +223,29 @@ struct RegDirty {
                             reinterpret_cast<const u8*>(regs.reg_array.data());
         Mark(u32(offset / sizeof(u32)), u32((sizeof(T) + sizeof(u32) - 1) / sizeof(u32)));
     }
+    template <typename Func>
+    void ForEachBlock(Func&& fn) const {
+        u64 wm = word_mask;
+        while (wm) {
+            const u32 w = static_cast<u32>(std::countr_zero(wm));
+            wm &= wm - 1;
+            u64 bits = words[w];
+            const u32 base = w << 6;
+            while (bits) {
+                const u32 b = static_cast<u32>(std::countr_zero(bits));
+                bits &= bits - 1;
+                fn(base + b);
+            }
+        }
+    }
     void Clear() {
-        blocks.reset();
+        u64 wm = word_mask;
+        while (wm) {
+            const u32 w = static_cast<u32>(std::countr_zero(wm));
+            wm &= wm - 1;
+            words[w] = 0;
+        }
+        word_mask = 0;
         reset = false;
     }
 };
@@ -232,13 +259,11 @@ struct RegDelta {
         reset = dirty.reset;
         blocks.clear();
         words.clear();
-        for (u32 block = 0; block < RegDirty::NumBlocks; ++block) {
-            if (dirty.blocks.test(block)) {
-                blocks.push_back(u16(block));
-                const u32* src = regs.reg_array.data() + block * RegDirty::BlockWords;
-                words.insert(words.end(), src, src + RegDirty::BlockWords);
-            }
-        }
+        dirty.ForEachBlock([&](u32 block) {
+            blocks.push_back(u16(block));
+            const u32* src = regs.reg_array.data() + block * RegDirty::BlockWords;
+            words.insert(words.end(), src, src + RegDirty::BlockWords);
+        });
     }
     void Apply(Regs& regs) const {
         if (reset) {
