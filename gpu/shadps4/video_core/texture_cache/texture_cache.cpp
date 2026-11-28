@@ -718,6 +718,35 @@ ImageId TextureCache::FindImageFromRange(VAddr address, size_t size, bool ensure
     return {};
 }
 
+ImageId TextureCache::CreateCopyImage(ImageId src_id, VAddr dst_addr) {
+    std::scoped_lock lock{mutex};
+    const Image& src = slot_images[src_id];
+    if (src.info.props.is_depth || !src.info.props.is_tiled || src.info.guest_size == 0) {
+        return {};
+    }
+    bool has_overlap = false;
+    ForEachImageInRegion(dst_addr, src.info.guest_size,
+                         [&](ImageId, Image&) { has_overlap = true; });
+    if (has_overlap) {
+        return {};
+    }
+    ImageInfo dst_info = src.info;
+    dst_info.guest_address = dst_addr;
+    dst_info.meta_info = {};
+    dst_info.stencil_addr = 0;
+    dst_info.stencil_size = 0;
+    dst_info.props.has_stencil = 0;
+    const ImageId dst_id = InsertImage(dst_info);
+    RegisterImage(dst_id);
+    TrackImage(dst_id);
+    Image& dst = slot_images[dst_id];
+    dst.usage.texture = 1u;
+    dst.flags &= ~ImageFlagBits::Dirty;
+    dst.flags |= ImageFlagBits::GpuModified;
+    dst.tick_accessed_last = scheduler.CurrentTick();
+    return dst_id;
+}
+
 ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc, ViewMemo* memo,
                                      bool refresh) {
     Image& image = slot_images[image_id];

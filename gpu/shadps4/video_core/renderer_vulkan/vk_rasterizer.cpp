@@ -2083,29 +2083,50 @@ bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline) {
         return false;
     }
 
-    // Find images the buffer alias
-    const auto image0_id = texture_cache.FindImageFromRange(buf0.base_address, buf0.GetSize());
-    if (!image0_id) {
+    static const bool fast_img_copy = std::getenv("BB_NO_FAST_IMG_COPY") == nullptr;
+
+    // Identify source and destination buffers before looking up/creating images.
+    const AmdGpu::Buffer& src_buf = desc0.is_written ? buf1 : buf0;
+    const AmdGpu::Buffer& dst_buf = desc0.is_written ? buf0 : buf1;
+
+    // Find images the buffers alias
+    const auto src_id = texture_cache.FindImageFromRange(src_buf.base_address, src_buf.GetSize());
+    if (!src_id) {
         return false;
     }
-    const auto image1_id =
-        texture_cache.FindImageFromRange(buf1.base_address, buf1.GetSize(), false);
-    if (!image1_id) {
+    auto dst_id = texture_cache.FindImageFromRange(dst_buf.base_address, dst_buf.GetSize(), false);
+    if (!dst_id) {
+        if (fast_img_copy) {
+            const auto& src_probe = texture_cache.GetImage(src_id);
+            if (src_probe.info.guest_size == src_buf.GetSize()) {
+                dst_id = texture_cache.CreateCopyImage(src_id, dst_buf.base_address);
+            }
+        }
+        if (!dst_id) {
+            return false;
+        }
+    }
+
+    // Image copy must be valid (re-fetch src_image after potential slot_images growth).
+    VideoCore::Image& src_image = texture_cache.GetImage(src_id);
+    VideoCore::Image& dst_image = texture_cache.GetImage(dst_id);
+    const bool exact_size = src_image.info.guest_size == src_buf.GetSize();
+    // Depth+stencil copies (e.g. D32S8 -> R32F) often span both depth (guest_size) and trailing
+    // stencil (+HTile) planes in the raw compute buffer; CopyColorAndDepth copies the depth plane.
+    const bool depth_with_stencil =
+        fast_img_copy && src_image.info.props.has_stencil &&
+        src_buf.GetSize() >= src_image.info.guest_size &&
+        src_buf.GetSize() <= src_image.info.guest_size + src_image.info.stencil_size + 2_MB;
+    if (src_image.info.guest_size != dst_image.info.guest_size ||
+        src_image.info.pitch != dst_image.info.pitch || (!exact_size && !depth_with_stencil) ||
+        src_image.info.num_bits != dst_image.info.num_bits) {
         return false;
     }
 
-    // Image copy must be valid
-    VideoCore::Image& image0 = texture_cache.GetImage(image0_id);
-    VideoCore::Image& image1 = texture_cache.GetImage(image1_id);
-    if (image0.info.guest_size != image1.info.guest_size ||
-        image0.info.pitch != image1.info.pitch || image0.info.guest_size != buf0.GetSize() ||
-        image0.info.num_bits != image1.info.num_bits) {
-        return false;
-    }
-
-    // Perform image copy
-    VideoCore::Image& src_image = desc0.is_written ? image1 : image0;
-    VideoCore::Image& dst_image = desc0.is_written ? image0 : image1;
+    // Perform image copy directly on GPU (avoids TileImage + compute copy + DetileImage + upload).
+    const u64 tick = scheduler.CurrentTick();
+    src_image.tick_accessed_last = tick;
+    dst_image.tick_accessed_last = tick;
     runtime.CopyColorAndDepth(&src_image, &dst_image);
     return true;
 }

@@ -123,6 +123,10 @@ public:
     /// Retrieves image whose address matches provided
     [[nodiscard]] ImageId FindImageFromRange(VAddr address, size_t size, bool ensure_valid = true);
 
+    /// Creates a registered destination image at dst_addr cloned from src_id for on-GPU compute
+    /// image copies when the destination address has not yet been bound as a texture.
+    [[nodiscard]] ImageId CreateCopyImage(ImageId src_id, VAddr dst_addr);
+
     /// bbport: a FindView result remembered by the caller for the same image and view info.
     struct ViewMemo {
         ImageId image_id{};

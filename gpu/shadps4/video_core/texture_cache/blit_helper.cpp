@@ -248,6 +248,104 @@ void BlitHelper::CopyBetweenMsImages(u32 width, u32 height, u32 num_samples,
     scheduler.GetDynamicState().Invalidate();
 }
 
+void BlitHelper::CopyDepthToColor(u32 width, u32 height, vk::Format src_pixel_format,
+                                  vk::Format dst_pixel_format, vk::Image source, vk::Image dest) {
+    const vk::ImageViewUsageCreateInfo src_usage_ci{.usage = vk::ImageUsageFlagBits::eSampled};
+    const vk::ImageViewCreateInfo src_view_ci = {
+        .pNext = &src_usage_ci,
+        .image = source,
+        .viewType = vk::ImageViewType::e2D,
+        .format = src_pixel_format,
+        .subresourceRange{
+            .aspectMask = vk::ImageAspectFlagBits::eDepth,
+            .baseMipLevel = 0U,
+            .levelCount = 1U,
+            .baseArrayLayer = 0U,
+            .layerCount = 1U,
+        },
+    };
+    const auto [src_view_result, src_view] = instance.GetDevice().createImageView(src_view_ci);
+    ASSERT_MSG(src_view_result == vk::Result::eSuccess, "Failed to create image view: {}",
+               vk::to_string(src_view_result));
+
+    const vk::ImageViewUsageCreateInfo dst_usage_ci{.usage =
+                                                        vk::ImageUsageFlagBits::eColorAttachment};
+    const vk::ImageViewCreateInfo dst_view_ci = {
+        .pNext = &dst_usage_ci,
+        .image = dest,
+        .viewType = vk::ImageViewType::e2D,
+        .format = dst_pixel_format,
+        .subresourceRange{
+            .aspectMask = vk::ImageAspectFlagBits::eColor,
+            .baseMipLevel = 0U,
+            .levelCount = 1U,
+            .baseArrayLayer = 0U,
+            .layerCount = 1U,
+        },
+    };
+    const auto [dst_view_result, dst_view] = instance.GetDevice().createImageView(dst_view_ci);
+    ASSERT_MSG(dst_view_result == vk::Result::eSuccess, "Failed to create image view: {}",
+               vk::to_string(dst_view_result));
+    scheduler.DeferOperation([device = instance.GetDevice(), src_view, dst_view] {
+        device.destroyImageView(src_view);
+        device.destroyImageView(dst_view);
+    });
+
+    Vulkan::RenderState state{};
+    state.width = width;
+    state.height = height;
+    state.num_layers = 1;
+    state.num_color_attachments = 1;
+    state.color_attachments[0].image_view = dst_view;
+    state.color_attachments[0].image_layout = vk::ImageLayout::eColorAttachmentOptimal;
+    state.color_attachments[0].is_clear = true;
+    scheduler.BeginRendering(state);
+
+    const MsPipelineKey key{1u, dst_pixel_format, false};
+    auto it = std::ranges::find(ms_image_copy_pl, key, &MsPipeline::first);
+    if (it == ms_image_copy_pl.end()) {
+        CreateMsCopyPipeline(key);
+        it = --ms_image_copy_pl.end();
+    }
+    const vk::DescriptorImageInfo image_info = {
+        .sampler = VK_NULL_HANDLE,
+        .imageView = src_view,
+        .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+    };
+    const vk::Viewport viewport = {
+        .x = 0,
+        .y = 0,
+        .width = float(state.width),
+        .height = float(state.height),
+        .minDepth = 0.f,
+        .maxDepth = 1.f,
+    };
+    const vk::Rect2D scissor = {
+        .offset = {0, 0},
+        .extent = {state.width, state.height},
+    };
+    const vk::PipelineLayout layout = *single_texture_pl_layout;
+    const vk::Pipeline pipeline = *it->second;
+    scheduler.Record([layout, pipeline, image_info, viewport, scissor](vk::CommandBuffer cmdbuf) {
+        const vk::WriteDescriptorSet texture_write = {
+            .dstSet = VK_NULL_HANDLE,
+            .dstBinding = 0U,
+            .dstArrayElement = 0U,
+            .descriptorCount = 1U,
+            .descriptorType = vk::DescriptorType::eSampledImage,
+            .pImageInfo = &image_info,
+        };
+        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, layout, 0U, texture_write);
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline);
+        cmdbuf.setViewportWithCount(viewport);
+        cmdbuf.setScissorWithCount(scissor);
+        cmdbuf.draw(3, 1, 0, 0);
+    });
+
+    scheduler.EndRendering();
+    scheduler.GetDynamicState().Invalidate();
+}
+
 void BlitHelper::CreateShaders() {
     const auto device = instance.GetDevice();
     fs_tri_vertex = Vulkan::CompileSPV(FS_TRI_VERT, device);
