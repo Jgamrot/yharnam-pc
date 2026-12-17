@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "video_core/renderer_vulkan/vk_temporal_upscaler.h"
+#include "video_core/renderer_vulkan/vk_checkpoints.h"
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
 #include "video_core/renderer_vulkan/motion_history.h"
 #include "video_core/renderer_vulkan/vk_scene_resolution.h"
@@ -717,6 +718,8 @@ void TemporalUpscaler::RecordTaa(vk::CommandBuffer cmdbuf, vk::ImageView color,
     cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *taa_pipeline_layout, 0, writes);
     cmdbuf.pushConstants(*taa_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0,
                          sizeof(params), &params);
+    GpuCheckpoint(cmdbuf, CheckpointKind::Upscaler, (out_width + 7) / 8, (out_height + 7) / 8, 1,
+                  __LINE__);
     cmdbuf.dispatch((out_width + 7) / 8, (out_height + 7) / 8, 1);
     const auto& settings = BbSettings::Get();
     const float strength = std::clamp(settings.sharpness.load(), 0.0f, 2.0f);
@@ -740,6 +743,8 @@ void TemporalUpscaler::RecordTaa(vk::CommandBuffer cmdbuf, vk::ImageView color,
                                     *taa_sharpen_pipeline_layout, 0, sharpen_writes);
         cmdbuf.pushConstants(*taa_sharpen_pipeline_layout, vk::ShaderStageFlagBits::eCompute,
                              0, sizeof(strength), &strength);
+        GpuCheckpoint(cmdbuf, CheckpointKind::Upscaler, (out_width + 7) / 8,
+                      (out_height + 7) / 8, 1, __LINE__);
         cmdbuf.dispatch((out_width + 7) / 8, (out_height + 7) / 8, 1);
     }
     taa_next = 1 - taa_next;
@@ -830,6 +835,7 @@ void TemporalUpscaler::ExtraSharpen(vk::CommandBuffer cmdbuf, vk::Image target, 
                                 writes);
     cmdbuf.pushConstants(*taa_sharpen_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0,
                          sizeof(extra), &extra);
+    GpuCheckpoint(cmdbuf, CheckpointKind::Upscaler, (w + 7) / 8, (h + 7) / 8, 1, __LINE__);
     cmdbuf.dispatch((w + 7) / 8, (h + 7) / 8, 1);
     image_barrier(target, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
                   vk::AccessFlagBits2::eShaderStorageWrite, all, rw);
@@ -995,6 +1001,7 @@ bool TemporalUpscaler::RecordReactive(vk::ImageView color_view) {
                                     writes);
         cmdbuf.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0,
                              sizeof(params), params.data());
+        GpuCheckpoint(cmdbuf, CheckpointKind::Upscaler, (w + 7) / 8, (h + 7) / 8, 1, __LINE__);
         cmdbuf.dispatch((w + 7) / 8, (h + 7) / 8, 1);
         const vk::ImageMemoryBarrier2 to_read{
             .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
@@ -1242,6 +1249,7 @@ void TemporalUpscaler::Run() {
                                     writes);
         cmdbuf.pushConstants(*merge_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0,
                              sizeof(mode), &mode);
+        GpuCheckpoint(cmdbuf, CheckpointKind::Upscaler, (ow + 7) / 8, (oh + 7) / 8, 1, __LINE__);
         cmdbuf.dispatch((ow + 7) / 8, (oh + 7) / 8, 1);
     }
 }

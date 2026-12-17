@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// bbport: GPU breadcrumbs for a lost device (a hang Windows reset the GPU from).
+//
+// VK_NV_device_diagnostic_checkpoints keeps what the GPU had in flight. Each checkpoint's
+// marker is the sequence number of an entry in a ring buffer that says what the command was
+// (a draw with its shaders, a dispatch with its group counts). When the device is lost, the
+// last markers name the command the GPU was running, not only the wait that noticed it.
+#pragma once
+
+#include "common/types.h"
+#include "video_core/renderer_vulkan/vk_common.h"
+
+namespace Vulkan {
+
+class Instance;
+
+enum class CheckpointKind : u32 {
+    Submit = 1,
+    Draw = 2,
+    DrawIndirect = 3,
+    Dispatch = 4,
+    DispatchIndirect = 5,
+    Upscaler = 6,
+    Done = 7,
+    Pass = 8,
+    PassDone = 9,
+    Source = 10,
+};
+
+/// Called once the device's extensions are known.
+void GpuCheckpointsAvailable(bool available);
+
+/// Called once the device and its allocator exist: makes the buffer indirect dispatch counts
+/// are copied into for the report.
+void GpuCheckpointsInit(const Instance& instance);
+
+/// False when the device offers no VK_NV_device_diagnostic_checkpoints, or BB_GPU_CHECKPOINTS=0.
+bool GpuCheckpointsEnabled();
+
+/// Records a checkpoint for a command (a, b, c and hash say what it was) into the command
+/// buffer. Nothing when checkpoints are off.
+void GpuCheckpoint(vk::CommandBuffer cmdbuf, CheckpointKind kind, u32 a = 0, u32 b = 0,
+                   u32 c = 0, u64 hash = 0);
+
+/// A checkpoint for an indirect dispatch that also copies its 3 group counts to the host, so a
+/// hang on it reports the counts the GPU read (the shader that wrote them runs on the GPU).
+void GpuCheckpointDispatchIndirect(vk::CommandBuffer cmdbuf, vk::Buffer args, u64 offset,
+                                   u64 shader_hash);
+
+/// A checkpoint naming where the command after it was recorded (file and line). Every recorded
+/// command outside a render pass gets one, so the last executed marker names the stuck command
+/// even when it is a copy, a barrier flush or an upload with no marker of its own.
+void GpuCheckpointSource(vk::CommandBuffer cmdbuf, u32 line, const char* file);
+
+/// Prints the GPU's last checkpoints and the recent recorded ones. Called on a lost device.
+void GpuCheckpointsReport(const Instance& instance);
+
+} // namespace Vulkan

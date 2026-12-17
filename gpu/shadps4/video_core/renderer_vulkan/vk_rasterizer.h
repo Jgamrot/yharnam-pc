@@ -433,6 +433,10 @@ private:
         VertexInputs<vk::DeviceSize> host_strides;
         u32 num_buffers = 0;
     } vertex_binds;
+    /// A zeroed buffer bound where a V# is null: VK_NULL_HANDLE is not a valid vertex buffer.
+    std::unique_ptr<VideoCore::Buffer> null_vertex_buffer;
+    /// The zeroed buffer, made on first use (null V#s, and BB_VERTEX_ZERO_BUFFERS=1).
+    VideoCore::Buffer* EnsureZeroVertexBuffer();
     struct IndexBind {
         vk::Buffer handle;
         u64 offset;

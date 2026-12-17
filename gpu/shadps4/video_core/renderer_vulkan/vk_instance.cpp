@@ -13,6 +13,7 @@
 #include "imgui/renderer/imgui_core.h"
 #include "sdl_window.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
+#include "video_core/renderer_vulkan/vk_checkpoints.h"
 #include "video_core/renderer_vulkan/vk_dlss.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
@@ -234,27 +235,54 @@ void Instance::DeviceLost(const char* where) const {
     reporting.lock();
     LOG_CRITICAL(Render_Vulkan, "GPU device lost ({}): the driver faulted or reset the GPU",
                  where);
-    vk::DeviceFaultCountsEXT counts{};
-    if (device_fault && device->getFaultInfoEXT(&counts, nullptr) == vk::Result::eSuccess) {
-        std::vector<vk::DeviceFaultAddressInfoEXT> addresses(counts.addressInfoCount);
-        std::vector<vk::DeviceFaultVendorInfoEXT> vendors(counts.vendorInfoCount);
-        counts.vendorBinarySize = 0;
-        vk::DeviceFaultInfoEXT info{.pAddressInfos = addresses.data(),
-                                    .pVendorInfos = vendors.data()};
-        const vk::Result result = device->getFaultInfoEXT(&counts, &info);
-        LOG_CRITICAL(Render_Vulkan, "Device fault ({}): {}", vk::to_string(result),
-                     info.description.data());
-        for (u32 i = 0; i < counts.addressInfoCount; ++i) {
-            LOG_CRITICAL(Render_Vulkan, "  address fault: {} at {:#x} (+-{:#x})",
-                         vk::to_string(addresses[i].addressType), addresses[i].reportedAddress,
-                         addresses[i].addressPrecision);
-        }
-        for (u32 i = 0; i < counts.vendorInfoCount; ++i) {
-            LOG_CRITICAL(Render_Vulkan, "  vendor fault: {} (code {:#x}, data {:#x})",
-                         vendors[i].description.data(), vendors[i].vendorFaultCode,
-                         vendors[i].vendorFaultData);
+    if (device_fault) {
+        // bbport: the counts can change between the two calls (the driver keeps filling them),
+        // and a second call with a zeroed vendorBinarySize only returned VK_INCOMPLETE with an
+        // empty description - no address at all. Ask again until the info fits.
+        vk::Result result = vk::Result::eIncomplete;
+        for (u32 attempt = 0; attempt < 4 && result == vk::Result::eIncomplete; ++attempt) {
+            vk::DeviceFaultCountsEXT counts{};
+            result = device->getFaultInfoEXT(&counts, nullptr);
+            if (result != vk::Result::eSuccess) {
+                LOG_CRITICAL(Render_Vulkan, "Device fault counts: {}", vk::to_string(result));
+                break;
+            }
+            std::vector<vk::DeviceFaultAddressInfoEXT> addresses(counts.addressInfoCount);
+            std::vector<vk::DeviceFaultVendorInfoEXT> vendors(counts.vendorInfoCount);
+            std::vector<char> binary(counts.vendorBinarySize);
+            vk::DeviceFaultInfoEXT info{
+                .pAddressInfos = addresses.data(),
+                .pVendorInfos = vendors.data(),
+                .pVendorBinaryData = binary.empty() ? nullptr : binary.data(),
+            };
+            result = device->getFaultInfoEXT(&counts, &info);
+            LOG_CRITICAL(Render_Vulkan, "Device fault ({}): {} ({} address, {} vendor infos, "
+                                        "{} vendor binary bytes)",
+                         vk::to_string(result), info.description.data(),
+                         counts.addressInfoCount, counts.vendorInfoCount,
+                         counts.vendorBinarySize);
+            for (u32 i = 0; i < addresses.size(); ++i) {
+                LOG_CRITICAL(Render_Vulkan, "  address fault: {} at {:#x} (+-{:#x})",
+                             vk::to_string(addresses[i].addressType),
+                             addresses[i].reportedAddress, addresses[i].addressPrecision);
+            }
+            for (u32 i = 0; i < vendors.size(); ++i) {
+                LOG_CRITICAL(Render_Vulkan, "  vendor fault: {} (code {:#x}, data {:#x})",
+                             vendors[i].description.data(), vendors[i].vendorFaultCode,
+                             vendors[i].vendorFaultData);
+            }
+            if (result == vk::Result::eSuccess && !binary.empty()) {
+                if (FILE* f = std::fopen("bb-vendor-fault.bin", "wb")) {
+                    std::fwrite(binary.data(), 1, binary.size(), f);
+                    std::fclose(f);
+                    LOG_CRITICAL(Render_Vulkan,
+                                 "  vendor binary saved: bb-vendor-fault.bin ({} bytes)",
+                                 binary.size());
+                }
+            }
         }
     }
+    GpuCheckpointsReport(*this);
     BbSettings::NoteDeviceLost();
     UNREACHABLE_MSG("GPU device lost");
 }
@@ -271,7 +299,8 @@ bool Instance::CreateDevice() {
         vk::PhysicalDeviceImage2DViewOf3DFeaturesEXT, vk::PhysicalDeviceShaderClockFeaturesKHR,
         vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR,
         vk::PhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE,
-        vk::PhysicalDeviceFaultFeaturesEXT>();
+        vk::PhysicalDeviceFaultFeaturesEXT,
+        vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT>();
     features = feature_chain.get().features;
 
     const vk::StructureChain properties_chain = physical_device.getProperties2<
@@ -349,6 +378,12 @@ bool Instance::CreateDevice() {
     depth_clip_control = add_extension(VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME);
     depth_clip_enable = add_extension(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME);
     vertex_input_dynamic_state = add_extension(VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
+    // bbport: BB_VERTEX_INPUT_DYNAMIC=0 keeps the vertex input in the pipeline state (A/B for a
+    // hang at vkCmdSetVertexInputEXT).
+    if (const char* v = std::getenv("BB_VERTEX_INPUT_DYNAMIC"); v && v[0] == '0') {
+        std::printf("GPU: dynamic vertex input off (BB_VERTEX_INPUT_DYNAMIC=0)\n");
+        vertex_input_dynamic_state = false;
+    }
     list_restart = add_extension(VK_EXT_PRIMITIVE_TOPOLOGY_LIST_RESTART_EXTENSION_NAME);
     if (list_restart) {
         list_restart_features =
@@ -425,6 +460,19 @@ bool Instance::CreateDevice() {
     }
     device_fault = feature_chain.get<vk::PhysicalDeviceFaultFeaturesEXT>().deviceFault &&
                    add_extension(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+    // bbport: what the GPU was running when it hangs (vk_checkpoints.h). Free when unused.
+    GpuCheckpointsAvailable(
+        add_extension(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME));
+    // bbport: a render pass may leave a color attachment unused (null view) while the pipeline
+    // still names its format; without this the draw is invalid (VUID-...-dynamicRenderingUnused
+    // Attachments-08912), and an attachment mismatch is the kind of state a GPU hangs on.
+    const bool unused_attachments =
+        feature_chain.get<vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT>()
+            .dynamicRenderingUnusedAttachments &&
+        add_extension(VK_EXT_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_EXTENSION_NAME);
+    if (unused_attachments) {
+        LOG_INFO(Render_Vulkan, "- dynamicRenderingUnusedAttachments: true");
+    }
     const bool calibrated_timestamps =
         TRACY_GPU_ENABLED ? add_extension(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) : false;
     // bbport (Awakenchan 0.9.37 beta 6): VK_NV_low_latency2 for its boost hint alone (Swapchain).
@@ -649,6 +697,9 @@ bool Instance::CreateDevice() {
         vk::PhysicalDeviceFaultFeaturesEXT{
             .deviceFault = true,
         },
+        vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT{
+            .dynamicRenderingUnusedAttachments = true,
+        },
     };
 
     if (!custom_border_color) {
@@ -711,6 +762,9 @@ bool Instance::CreateDevice() {
     }
     if (!device_fault) {
         device_chain.unlink<vk::PhysicalDeviceFaultFeaturesEXT>();
+    }
+    if (!unused_attachments) {
+        device_chain.unlink<vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT>();
     }
 
     auto [device_result, dev] = physical_device.createDeviceUnique(device_chain.get());
@@ -778,6 +832,7 @@ bool Instance::CreateDevice() {
     }
 
     CreateAllocator();
+    GpuCheckpointsInit(*this);
     return true;
 }
 

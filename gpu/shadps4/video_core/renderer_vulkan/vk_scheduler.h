@@ -10,6 +10,7 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <source_location>
 #include <span>
 #include <utility>
 #include <vector>
@@ -23,6 +24,7 @@
 #include "common/unique_function.h"
 #include "video_core/amdgpu/regs_color.h"
 #include "video_core/amdgpu/regs_primitive.h"
+#include "video_core/renderer_vulkan/vk_checkpoints.h"
 #include "video_core/renderer_vulkan/vk_resource_pool.h"
 #include "video_core/renderer_vulkan/vk_semaphore.h"
 
@@ -741,21 +743,38 @@ public:
 
     /// Records `func(vk::CommandBuffer)` in order with other commands. The closure must own
     /// everything it uses (capture by value): it may run later on the recording thread.
+    /// bbport: outside a render pass the command gets a checkpoint naming this call site
+    /// (vk_checkpoints.h), so the last marker before a hang names the stuck command.
     template <typename Func>
-    void Record(Func&& func) {
+    void Record(Func&& func, std::source_location loc = std::source_location::current()) {
+        const bool in_pass = is_rendering;
         if (!recording_threaded || direct_mode) {
+            if (!in_pass) {
+                GpuCheckpointSource(current_cmdbuf, loc.line(), loc.file_name());
+            }
             func(current_cmdbuf);
             return;
         }
         if (BbToggle::Disabled(BbToggle::ThreadedRecording)) {
             SyncRecording();
             direct_mode = true;
+            if (!in_pass) {
+                GpuCheckpointSource(current_cmdbuf, loc.line(), loc.file_name());
+            }
             func(current_cmdbuf);
             return;
         }
-        if (!record_chunk->Push(std::forward<Func>(func))) {
+        // The marker travels with the command to the recording thread. A failed Push leaves
+        // the closure untouched, so the retry after RetireChunk() can still use it.
+        auto wrapped = [func = std::forward<Func>(func), loc, in_pass](vk::CommandBuffer cmdbuf) mutable {
+            if (!in_pass) {
+                GpuCheckpointSource(cmdbuf, loc.line(), loc.file_name());
+            }
+            func(cmdbuf);
+        };
+        if (!record_chunk->Push(std::move(wrapped))) {
             RetireChunk();
-            const bool pushed = record_chunk->Push(std::forward<Func>(func));
+            const bool pushed = record_chunk->Push(std::move(wrapped));
             ASSERT(pushed);
         }
     }
