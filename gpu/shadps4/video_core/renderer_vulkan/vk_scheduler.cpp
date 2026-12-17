@@ -104,7 +104,9 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
         .renderArea =
             {
                 .offset = {0, 0},
-                .extent = {render_state.width, render_state.height},
+                // A zero extent is invalid; a pass of one pixel at startup costs nothing.
+                .extent = {std::max<u32>(render_state.width, 1),
+                           std::max<u32>(render_state.height, 1)},
             },
         .layerCount = render_state.num_layers,
         .colorAttachmentCount = render_state.num_color_attachments,

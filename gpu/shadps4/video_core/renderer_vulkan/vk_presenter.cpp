@@ -114,6 +114,9 @@ static vk::Rect2D FitImage(s32 frame_width, s32 frame_height, s32 swapchain_widt
         dst_width = static_cast<s32>(swapchain_height * frame_aspect);
     }
 
+    // The fit can round to zero for a tiny swapchain; a zero-extent blit is invalid.
+    dst_width = std::max<u32>(dst_width, 1);
+    dst_height = std::max<u32>(dst_height, 1);
     const s32 offset_x = (swapchain_width - dst_width) / 2;
     const s32 offset_y = (swapchain_height - dst_height) / 2;
 
