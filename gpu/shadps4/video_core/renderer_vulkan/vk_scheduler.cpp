@@ -332,7 +332,14 @@ void Scheduler::RecorderThread(std::stop_token stoken) {
         chunk->Execute(current_cmdbuf);
         {
             std::scoped_lock lk{recorder_mutex};
-            free_chunks.push_back(std::move(chunk));
+            // bbport: a command may read RecordData() storage of an earlier chunk (a Push that
+            // did not fit moves the command to the next chunk): an executed chunk is kept for a
+            // few more executions before it can be reused, so those spans stay valid.
+            retired_chunks.push_back(std::move(chunk));
+            if (retired_chunks.size() > 8) {
+                free_chunks.push_back(std::move(retired_chunks.front()));
+                retired_chunks.pop_front();
+            }
             recorder_busy = false;
             if (recorder_queue.empty()) {
                 recorder_idle_cv.notify_all();

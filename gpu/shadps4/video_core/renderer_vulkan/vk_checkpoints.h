@@ -25,6 +25,11 @@ enum class CheckpointKind : u32 {
     Pass = 8,
     PassDone = 9,
     Source = 10,
+    Guest = 11,
+    GuestVertex = 12,
+    SnapshotImage = 13,
+    SnapshotBuffer = 14,
+    Sanity = 15,
 };
 
 /// Called once the device's extensions are known.
@@ -51,6 +56,33 @@ void GpuCheckpointDispatchIndirect(vk::CommandBuffer cmdbuf, vk::Buffer args, u6
 /// command outside a render pass gets one, so the last executed marker names the stuck command
 /// even when it is a copy, a barrier flush or an upload with no marker of its own.
 void GpuCheckpointSource(vk::CommandBuffer cmdbuf, u32 line, const char* file);
+
+/// A checkpoint naming the guest-side command the markers after it belong to: the guest
+/// address it reads (index buffer for a draw, program or argument buffer for a dispatch) and
+/// its ordinal in this run, so the trace reads as a game-side sequence, not only shader hashes.
+/// aux: a draw's index offset.
+void GpuCheckpointGuest(vk::CommandBuffer cmdbuf, VAddr address, bool dispatch, u32 aux = 0);
+
+/// A checkpoint naming the vertex buffer a draw reads: its guest address, binding stride, the
+/// first vertex, and the buffer's size - so a hang can be checked against the real buffer.
+void GpuCheckpointVertex(vk::CommandBuffer cmdbuf, VAddr address, u32 stride, u32 first_vertex,
+                         u64 size);
+
+/// The descriptor snapshot of one binding of a draw with the snapshot shader
+/// (BB_SNAPSHOT_SHADER, default the composite): the bound handle, the image or guest address
+/// behind it, size, offset or view range, and how many events ago it was created or destroyed.
+/// Ring only - no GPU marker, so the timing of the game does not change.
+void GpuCheckpointSnapshot(u32 index, u64 handle, u64 parent, u64 aux1, u64 aux2,
+                           u32 created_events_ago, u32 destroyed_events_ago, bool image);
+
+/// Appends the checkpoint ring so far to the trace file at once, for the crash path: the
+/// process can be gone before the next periodic flush. Never waits for the flush lock
+/// without a bound.
+void GpuCheckpointsFlushToDisk();
+
+/// The sanity checks' entry: the draw ordinal (the same numbers as the guest draw lines), the
+/// field that failed, its value and the shader hash. Ring only, no GPU marker.
+void GpuCheckpointSanity(u32 field, u32 value, u64 shader_hash);
 
 /// Prints the GPU's last checkpoints and the recent recorded ones. Called on a lost device.
 void GpuCheckpointsReport(const Instance& instance);

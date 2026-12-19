@@ -908,6 +908,11 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
     const bool is_patched = patch && EmulatorSettings.IsPatchShaders();
     if (is_patched) {
         LOG_INFO(Loader, "Loaded patch for {} shader {:#x}", info.hw_stage, info.pgm_hash);
+        // bbport: on stdout too, where the log level cannot hide it (a patched shader must be
+        // told apart from one the cache served).
+        std::printf("GPU: shader %016llx uses the patch (%zu words)\n",
+                    static_cast<unsigned long long>(info.pgm_hash), patch->size());
+        std::fflush(stdout);
         module = CompileSPV(*patch, instance.GetDevice());
     } else {
         module = CompileSPV(spv, instance.GetDevice());

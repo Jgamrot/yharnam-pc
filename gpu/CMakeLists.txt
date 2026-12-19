@@ -283,7 +283,7 @@ if (WIN32)
     target_compile_options(bbgpu PRIVATE
         "SHELL:-include \"${CMAKE_CURRENT_SOURCE_DIR}/shim/bb_win_compat.h\"")
     target_include_directories(bbgpu PRIVATE third_party/xbyak)
-    target_link_libraries(bbgpu PUBLIC Vulkan::Vulkan ws2_32 bcrypt ntdll synchronization winmm)
+    target_link_libraries(bbgpu PUBLIC Vulkan::Vulkan ws2_32 bcrypt ntdll synchronization winmm dbghelp)
 else()
     target_link_libraries(bbgpu PUBLIC PkgConfig::X11)
 endif()

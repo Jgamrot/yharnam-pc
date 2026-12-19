@@ -34,7 +34,7 @@ public:
     ~Instance();
 
     /// Returns a formatted string for the driver version
-    std::string GetDriverVersionName();
+    std::string GetDriverVersionName() const;
 
     /// Gets a compatibility format if the format is not supported.
     [[nodiscard]] vk::Format GetSupportedFormat(vk::Format format,

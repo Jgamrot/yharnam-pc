@@ -240,7 +240,16 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
         copy.dstOffset += download.offset;
     }
     runtime.CopyBuffer(arena, download.buffer, copies);
+    const auto wait_start = std::chrono::steady_clock::now();
     scheduler.Finish();
+    const double wait_ms = std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - wait_start)
+                               .count();
+    if (wait_ms >= 50.0) {
+        LOG_INFO(Render_Vulkan,
+                 "Write fence: the guest read waited {:.1f} ms for the GPU at {:#x} ({} KiB)",
+                 wait_ms, device_addr, total_size_bytes / 1024);
+    }
 
     download.buffer->Invalidate(download.offset, download.size);
     for (const auto& copy : copies) {
@@ -652,6 +661,15 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
             const u64 chunk = start >> blocks_per_chunk_shift;
             const ChunkBacking chunk_backing = AllocateArenaChunk(alloc_info);
             chunk_memory[chunk] = chunk_backing;
+            // On the shared GPU timeline (gpu_events.h): what memory a range got, so a loss
+            // can be read against the resource event log.
+            VideoCore::RecordResourceEvent(
+                VideoCore::GpuResourceEvent::BufferCreated, 0, start << block_shift,
+                u64{1} << blocks_per_chunk_shift,
+                static_cast<u64>(reinterpret_cast<uintptr_t>(
+                    static_cast<VkDeviceMemory>(chunk_backing.memory))),
+                static_cast<u64>(reinterpret_cast<uintptr_t>(
+                    static_cast<VkBuffer>(arena->Handle()))));
 
             Backing backing;
             backing.start = start;
@@ -981,6 +999,13 @@ void BufferCache::RunGarbageCollector(u64 used_memory, u64 pressure_memory, u64 
         // Freed (or its reserve slot given back) once the GPU has finished the commands
         // submitted with the release.
         const ChunkBacking backing = chunk_memory[chunk];
+        // On the shared GPU timeline (gpu_events.h): memory behind this range is released, and
+        // a later event at the same address is its rebind.
+        VideoCore::RecordResourceEvent(
+            VideoCore::GpuResourceEvent::BufferDestroyed, 0, address, chunk_size,
+            static_cast<u64>(reinterpret_cast<uintptr_t>(
+                static_cast<VkDeviceMemory>(backing.memory))),
+            0);
         if (backing.counted) {
             vram_allocated -= chunk_size;
         }

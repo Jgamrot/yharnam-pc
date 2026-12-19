@@ -79,7 +79,10 @@ enum : std::uint64_t {
 inline std::uint64_t ForcedOff() {
     static const std::uint64_t mask = [] {
         const char* readbacks = std::getenv("BB_READBACKS");
-        return readbacks && std::atoi(readbacks) == 2
+        const char* fence = std::getenv("BB_WRITE_FENCE");
+        const bool protected_reads = (readbacks && std::atoi(readbacks) == 2) ||
+                                     (fence && fence[0] == '1');
+        return protected_reads
                    ? std::uint64_t(ThreadedRecording | ParallelCopies | PoolSmallCopies)
                    : std::uint64_t(0);
     }();

@@ -4,6 +4,10 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <mutex>
+#include <thread>
 #include <boost/container/small_vector.hpp>
 #include <xxhash.h>
 
@@ -30,6 +34,23 @@ namespace VideoCore {
 
 static constexpr u64 PageShift = 12;
 static constexpr u64 NumFramesBeforeRemoval = 32;
+
+namespace {
+/// bbport (debug): how many texture cache locks this thread holds. Reading guest memory under
+/// the lock can fault, and the fault handler waits for the GPU, which can need this same lock:
+/// MaybeDirtyHash asserts the invariant so such an inversion fails loudly instead of hanging.
+thread_local u32 texture_lock_depth = 0;
+struct TextureLockGuard {
+    TextureLockGuard() {
+        ++texture_lock_depth;
+    }
+    ~TextureLockGuard() {
+        --texture_lock_depth;
+    }
+    TextureLockGuard(const TextureLockGuard&) = delete;
+    TextureLockGuard& operator=(const TextureLockGuard&) = delete;
+};
+} // namespace
 
 TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& scheduler_,
                            Vulkan::Runtime& runtime_, AmdGpu::Liverpool* liverpool_,
@@ -125,51 +146,91 @@ void TextureCache::DownloadImageMemory(ImageId image_id, bool sync) {
 /// first check never matched). Such an image lies within the faulting page: cheap to hash
 /// whole, and a CPU write past its first pixels still counts.
 u64 TextureCache::MaybeDirtyHash(const Image& image) {
+#ifndef NDEBUG
+    // Reading guest memory can take a page fault whose handler waits for the GPU, and the GPU
+    // work can need this lock: held here, the two wait on each other forever.
+    ASSERT_MSG(texture_lock_depth == 0,
+               "guest memory read while the texture cache lock is held: the fault handler can "
+               "deadlock against the GPU threads");
+#endif
     return XXH3_64bits(std::bit_cast<const u8*>(image.info.guest_address), image.info.guest_size);
 }
 
-void TextureCache::MarkAsMaybeDirty(ImageId image_id, Image& image) {
-    if (image.hash == 0) {
-        // Initialize hash
-        image.hash = MaybeDirtyHash(image);
-    }
+void TextureCache::MarkAsMaybeDirty(ImageId image_id, Image& image,
+                                    std::vector<PendingHash>& pending) {
     image.flags |= ImageFlagBits::MaybeCpuDirty;
     UntrackImage(image_id);
+    if (image.hash == 0) {
+        // Hash after the lock is released (InvalidateMemory): see PendingHash.
+        pending.push_back({image_id, image.image_uid, image.info.guest_address,
+                           image.info.guest_size, 0});
+    }
+}
+
+void TextureCache::HashPending(std::vector<PendingHash> pending) {
+    if (pending.empty()) {
+        return;
+    }
+    // No lock held: the reads may fault, and the fault path may wait for GPU work that needs
+    // the lock we are not holding now.
+    for (PendingHash& p : pending) {
+        p.hash = XXH3_64bits(std::bit_cast<const u8*>(p.address), p.size);
+    }
+    std::scoped_lock lock{mutex};
+    TextureLockGuard guard;
+    for (const PendingHash& p : pending) {
+        // The slot may have been freed or reused while unlocked: uid tells.
+        Image* image = TryGetImage(p.image_id, p.uid);
+        if (image != nullptr && image->hash == 0) {
+            image->hash = p.hash;
+        }
+    }
 }
 
 void TextureCache::InvalidateMemory(VAddr addr, size_t size) {
-    std::scoped_lock lock{mutex};
-    const auto pages_start = PageManager::GetPageAddr(addr);
-    const auto pages_end = PageManager::GetNextPageAddr(addr + size - 1);
-    ForEachImageInRegion(pages_start, pages_end - pages_start, [&](ImageId image_id, Image& image) {
-        const auto image_begin = image.info.guest_address;
-        const auto image_end = image.info.guest_address + image.info.guest_size;
-        if (image.Overlaps(addr, size)) {
-            // Modified region overlaps image, so the image was definitely accessed by this fault.
-            // Untrack the image, so that the range is unprotected and the guest can write freely.
-            image.flags |= ImageFlagBits::CpuDirty;
-            UntrackImage(image_id);
-        } else if (pages_end < image_end) {
-            // This page access may or may not modify the image.
-            // We should not mark it as dirty now. If it really was modified
-            // it will receive more invalidations on its other pages.
-            // Remove tracking from this page only.
-            UntrackImageHead(image_id);
-        } else if (image_begin < pages_start) {
-            // This page access does not modify the image but the page should be untracked.
-            // We should not mark this image as dirty now. If it really was modified
-            // it will receive more invalidations on its other pages.
-            UntrackImageTail(image_id);
-        } else {
-            // Image begins and ends on this page so it can not receive any more invalidations.
-            // We will check it's hash later to see if it really was modified.
-            MarkAsMaybeDirty(image_id, image);
-        }
-    });
+    // Images that span exactly this page are hashed after the lock is released: reading their
+    // guest memory can fault, and the fault handler waits for GPU work that can need this lock.
+    std::vector<PendingHash> pending;
+    {
+        std::scoped_lock lock{mutex};
+        TextureLockGuard guard;
+        const auto pages_start = PageManager::GetPageAddr(addr);
+        const auto pages_end = PageManager::GetNextPageAddr(addr + size - 1);
+        ForEachImageInRegion(pages_start, pages_end - pages_start,
+                             [&](ImageId image_id, Image& image) {
+            const auto image_begin = image.info.guest_address;
+            const auto image_end = image.info.guest_address + image.info.guest_size;
+            if (image.Overlaps(addr, size)) {
+                // Modified region overlaps image, so the image was definitely accessed by this
+                // fault. Untrack the image, so that the range is unprotected and the guest can
+                // write freely.
+                image.flags |= ImageFlagBits::CpuDirty;
+                UntrackImage(image_id);
+            } else if (pages_end < image_end) {
+                // This page access may or may not modify the image.
+                // We should not mark it as dirty now. If it really was modified
+                // it will receive more invalidations on its other pages.
+                // Remove tracking from this page only.
+                UntrackImageHead(image_id, pending);
+            } else if (image_begin < pages_start) {
+                // This page access does not modify the image but the page should be untracked.
+                // We should not mark this image as dirty now. If it really was modified
+                // it will receive more invalidations on its other pages.
+                UntrackImageTail(image_id, pending);
+            } else {
+                // Image begins and ends on this page so it can not receive any more
+                // invalidations. We will check its hash later to see if it really was
+                // modified.
+                MarkAsMaybeDirty(image_id, image, pending);
+            }
+        });
+    }
+    HashPending(std::move(pending));
 }
 
 void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size) {
     std::scoped_lock lock{mutex};
+    TextureLockGuard guard;
     ForEachImageInRegion(address, max_size, [&](ImageId image_id, Image& image) {
         // Only consider images that match base address.
         // TODO: Maybe also consider subresources
@@ -552,6 +613,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     ASSERT(info.guest_address != 0);
 
     std::scoped_lock lock{mutex};
+    TextureLockGuard guard;
 
     u64 key_hash = info.guest_address ^ info.guest_size << 17 ^ u64(info.pixel_format) << 40 ^
                    u64(info.size.width) << 24 ^ info.size.height ^ u64(desc.type) << 58 ^
@@ -825,7 +887,10 @@ void TextureCache::RefreshImage(Image& image) {
     TRACE_HINT(fmt::format("{:x}:{:x}", image.info.guest_address, image.info.guest_size));
 
     if (True(image.flags & ImageFlagBits::MaybeCpuDirty) &&
-        False(image.flags & ImageFlagBits::CpuDirty)) {
+        False(image.flags & ImageFlagBits::CpuDirty) && texture_lock_depth == 0) {
+        // Not under the cache lock: the hash reads guest memory, which can fault and wait for
+        // GPU work that needs that lock (see HashPending). Held, the image is refreshed below
+        // instead; the flag stays and the hash is compared at a later unlocked check.
         const u64 hash = MaybeDirtyHash(image);
         if (image.hash == hash) {
             image.flags &= ~ImageFlagBits::MaybeCpuDirty;
@@ -927,12 +992,94 @@ vk::Sampler TextureCache::GetSampler(const AmdGpu::Sampler& sampler,
     return it->second.Handle();
 }
 
+namespace {
+/// A Vulkan handle as the number validation prints.
+template <typename T>
+u64 HandleValue(T handle) {
+    return static_cast<u64>(reinterpret_cast<uintptr_t>(static_cast<typename T::CType>(handle)));
+}
+
+void RecordImageEvent(const Image& image, bool created) {
+    const u64 handle = image.backing ? HandleValue(image.backing->image.image) : 0;
+    RecordResourceEvent(created ? GpuResourceEvent::ImageCreated
+                                : GpuResourceEvent::ImageDestroyed,
+                        image.image_uid, image.info.guest_address, image.info.guest_size,
+                        handle, handle);
+}
+} // namespace
+
+void RecordImageViewEvent(u64 view_handle, u64 image_handle, u64 image_uid, VAddr address,
+                          u64 size, bool created) {
+    RecordResourceEvent(created ? GpuResourceEvent::ViewCreated : GpuResourceEvent::ViewDestroyed,
+                        image_uid, address, size, view_handle, image_handle);
+}
+
+void FlushImageEvents() {
+    FlushResourceEvents();
+}
+
+RecentImageActivity TextureCache::RecentActivityFor(VAddr address, u64 size) const {
+    return RecentImageActivityFor(address, size);
+}
+
+u32 TextureCache::StressRecreate(std::span<const ImageId> images, u32 salt) {
+    u32 done = 0;
+    // Vary: some passes one image, some several; every other one is resized.
+    const u32 count =
+        std::min<u32>(static_cast<u32>(images.size()), 1 + ((salt * 2654435761u >> 28) & 3));
+    for (u32 i = 0; i < count; ++i) {
+        const ImageId image_id = images[(salt * 7 + i * 13) % images.size()];
+        u64 old_handle = 0;
+        VAddr address = 0;
+        ImageInfo info{};
+        {
+            std::scoped_lock lock{mutex};
+            TextureLockGuard guard;
+            Image* image = TryGetImage(image_id, 0);
+            if (image == nullptr || !True(image->flags & ImageFlagBits::Registered)) {
+                continue;
+            }
+            old_handle = image->backing ? HandleValue(image->backing->image.image) : 0;
+            address = image->info.guest_address;
+            info = image->info;
+            // The normal destroy path: erase waits until the GPU is done with the commands
+            // already recorded against it.
+            FreeImage(image_id);
+        }
+        if (((salt + i) & 1) != 0) {
+            // A resize, the likely trigger: the image comes back larger.
+            info.size.width += 256;
+            info.UpdateSize();
+        }
+        // The normal create path (overlap resolution, registration, page table).
+        ImageDesc desc{};
+        desc.info = info;
+        desc.type = BindingType::Texture;
+        const ImageId new_id = FindImage(desc, true);
+        u64 new_handle = 0;
+        u64 new_uid = 0;
+        {
+            std::scoped_lock lock{mutex};
+            if (Image* image = TryGetImage(new_id, 0)) {
+                new_handle = image->backing ? HandleValue(image->backing->image.image) : 0;
+                new_uid = image->image_uid;
+            }
+        }
+        // On the shared timeline with the tag: after a loss the trail says what was recreated.
+        RecordResourceEvent(GpuResourceEvent::ImageStressRecreate, new_uid, address,
+                            info.guest_size, old_handle, new_handle);
+        ++done;
+    }
+    return done;
+}
+
 void TextureCache::RegisterImage(ImageId image_id) {
     BbStats::images_registered.fetch_add(1, std::memory_order_relaxed);
     Image& image = slot_images[image_id];
     ASSERT_MSG(False(image.flags & ImageFlagBits::Registered),
                "Trying to register an already registered image");
     image.flags |= ImageFlagBits::Registered;
+    RecordImageEvent(image, true);
     ++registry_generation;
     total_used_memory += Common::AlignUp(image.info.guest_size, 1024);
     ++image_count;
@@ -1040,7 +1187,7 @@ void TextureCache::UntrackImage(ImageId image_id) {
     }
 }
 
-void TextureCache::UntrackImageHead(ImageId image_id) {
+void TextureCache::UntrackImageHead(ImageId image_id, std::vector<PendingHash>& pending) {
     auto& image = slot_images[image_id];
     const auto image_begin = image.info.guest_address;
     if (!image.IsTracked() || image_begin < image.track_addr) {
@@ -1053,12 +1200,12 @@ void TextureCache::UntrackImageHead(ImageId image_id) {
         // This image spans only 2 pages and both are modified,
         // but the image itself was not directly affected.
         // Cehck its hash later.
-        MarkAsMaybeDirty(image_id, image);
+        MarkAsMaybeDirty(image_id, image, pending);
     }
     tracker.UpdatePageWatchers<false>(image_begin, size);
 }
 
-void TextureCache::UntrackImageTail(ImageId image_id) {
+void TextureCache::UntrackImageTail(ImageId image_id, std::vector<PendingHash>& pending) {
     auto& image = slot_images[image_id];
     const auto image_end = image.info.guest_address + image.info.guest_size;
     if (!image.IsTracked() || image.track_addr_end < image_end) {
@@ -1072,7 +1219,7 @@ void TextureCache::UntrackImageTail(ImageId image_id) {
         // This image spans only 2 pages and both are modified,
         // but the image itself was not directly affected.
         // Cehck its hash later.
-        MarkAsMaybeDirty(image_id, image);
+        MarkAsMaybeDirty(image_id, image, pending);
     }
     tracker.UpdatePageWatchers<false>(addr, size);
 }
@@ -1095,6 +1242,7 @@ void TextureCache::ReportMemory() {
     u64 idle = 0, idle_bytes = 0, kept = 0, kept_bytes = 0;
     {
         std::scoped_lock lock{mutex};
+        TextureLockGuard guard;
         lru_cache.ForEachItemBelow(minute_tick, [&](ImageId image_id) {
             const auto& image = slot_images[image_id];
             ++idle;
@@ -1215,6 +1363,7 @@ void TextureCache::GarbageCollectImages() {
     // Last used a minute ago or more (lru_touched_tick: real use, not the collector's Touch).
     const u64 minute_tick = gc_tick_at_second[(second - 60) % gc_tick_at_second.size()];
     std::scoped_lock lock{mutex};
+    TextureLockGuard guard;
     bool pressured = false;
     bool aggresive = false;
     u64 below_tick = 0;
@@ -1486,6 +1635,7 @@ void TextureCache::DeleteImage(ImageId image_id, bool now) {
     Image& image = slot_images[image_id];
     ASSERT_MSG(!image.IsTracked(), "Image was not untracked");
     ASSERT_MSG(False(image.flags & ImageFlagBits::Registered), "Image was not unregistered");
+    RecordImageEvent(image, false);
 
     // Remove any registered meta areas.
     const auto& meta_info = image.info.meta_info;
@@ -1518,6 +1668,16 @@ void TextureCache::EraseImage(ImageId image_id) {
     Image& image = slot_images[image_id];
     for (auto& backing : image.backing_images) {
         for (const ImageViewId image_view_id : backing.image_view_ids) {
+            // bbport: the view's end goes to the event log too: a handle reused for another
+            // image is only readable with both ends.
+            if (const auto& view = slot_image_views[image_view_id]; view.image_view) {
+                RecordImageViewEvent(
+                    static_cast<u64>(
+                        reinterpret_cast<uintptr_t>(static_cast<VkImageView>(*view.image_view))),
+                    static_cast<u64>(
+                        reinterpret_cast<uintptr_t>(static_cast<VkImage>(backing.image.image))),
+                    image.image_uid, image.info.guest_address, image.info.guest_size, false);
+            }
             slot_image_views.erase(image_view_id);
         }
     }

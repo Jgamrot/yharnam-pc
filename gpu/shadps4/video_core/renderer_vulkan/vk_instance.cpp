@@ -24,7 +24,19 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <string>
+
+#ifdef _WIN32
+#include <windows.h>
+#include <dbghelp.h>
+#endif
+
+namespace VideoCore {
+// bbport: in texture_cache.cpp: the image event log catches up at once (a device lost can kill
+// the process before the next periodic flush).
+void FlushImageEvents();
+} // namespace VideoCore
 
 namespace Vulkan {
 
@@ -210,7 +222,7 @@ Instance::~Instance() {
     vmaDestroyAllocator(allocator);
 }
 
-std::string Instance::GetDriverVersionName() {
+std::string Instance::GetDriverVersionName() const {
     // Extracted from
     // https://github.com/SaschaWillems/vulkan.gpuinfo.org/blob/5dddea46ea1120b0df14eef8f15ff8e318e35462/functions.php#L308-L314
     const u32 version = properties.driverVersion;
@@ -229,12 +241,84 @@ std::string Instance::GetDriverVersionName() {
     return GetReadableVersion(version);
 }
 
+#ifdef _WIN32
+// bbport: a dump written from inside the process while it is stuck: every thread, its stack
+// and registers, without a debugger or an exit path that loses it. tag names the file; stamp,
+// when given, is the shared name of the loss (dump, vendor binary and diagnostics together).
+void WriteProcessDump(const char* tag, const char* stamp = nullptr) {
+    static std::once_flag once;
+    std::call_once(once, [tag, stamp] {
+        // The trail catches up first: the next periodic flush may never come, and the last
+        // seconds are the ones needed. Neither flush waits for a lock without a bound.
+        VideoCore::FlushImageEvents();
+        GpuCheckpointsFlushToDisk();
+        const char* dir = std::getenv("BB_CRASH_DUMP_DIR");
+        if (dir == nullptr || *dir == '\0') {
+            dir = ".";
+        }
+        char own_stamp[32]{};
+        const char* name = stamp;
+        if (name == nullptr) {
+            SYSTEMTIME st{};
+            GetLocalTime(&st);
+            std::snprintf(own_stamp, sizeof(own_stamp), "%04u%02u%02u-%02u%02u%02u", st.wYear,
+                          st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+            name = own_stamp;
+        }
+        char path[MAX_PATH]{};
+        std::snprintf(path, sizeof(path), "%s\\bb-probe-%s-%s.dmp", dir, tag, name);
+        HANDLE file = CreateFileA(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                  FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) {
+            LOG_CRITICAL(Render_Vulkan, "Could not create the crash dump {}", path);
+            return;
+        }
+        MINIDUMP_EXCEPTION_INFORMATION info{};
+        info.ThreadId = GetCurrentThreadId();
+        info.ExceptionPointers = nullptr;
+        info.ClientPointers = FALSE;
+        const auto type = static_cast<MINIDUMP_TYPE>(MiniDumpWithThreadInfo |
+                                                     MiniDumpWithUnloadedModules);
+        const BOOL ok = MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), file, type,
+                                         &info, nullptr, nullptr);
+        CloseHandle(file);
+        LOG_CRITICAL(Render_Vulkan, "Crash dump {}: {}", ok ? "written" : "failed", path);
+    });
+}
+#endif
+
 void Instance::DeviceLost(const char* where) const {
     // The first thread to see it reports; the others wait here until the process exits.
     static std::mutex reporting;
     reporting.lock();
-    LOG_CRITICAL(Render_Vulkan, "GPU device lost ({}): the driver faulted or reset the GPU",
-                 where);
+    // The image event log catches up first: the process may be gone right after this report.
+    VideoCore::FlushImageEvents();
+    // One name for everything this loss leaves behind: the dump, the vendor binary and the
+    // diagnostics text sit together and can be compared against other crashes.
+    char stamp[32]{};
+    {
+        const std::time_t now = std::time(nullptr);
+        std::tm local{};
+#ifdef _WIN32
+        localtime_s(&local, &now);
+#else
+        localtime_r(&now, &local);
+#endif
+        std::strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", &local);
+    }
+    const char* dir_env = std::getenv("BB_CRASH_DUMP_DIR");
+    const std::string dir = dir_env != nullptr && *dir_env != '\0' ? dir_env : ".";
+    const std::string base = fmt::format("{}/bb-probe-device-lost-{}", dir, stamp);
+    std::string details;
+    const auto note = [&](std::string line) {
+        LOG_CRITICAL(Render_Vulkan, "{}", line);
+        details += line;
+        details += '\n';
+    };
+    note(fmt::format("GPU device lost ({}): the driver faulted or reset the GPU", where));
+    note(fmt::format("GPU: {} ({})", GetModelName(), GetVendorName()));
+    note(fmt::format("Driver: {}, Vulkan {}", GetDriverVersionName(),
+                     GetReadableVersion(ApiVersion())));
     if (device_fault) {
         // bbport: the counts can change between the two calls (the driver keeps filling them),
         // and a second call with a zeroed vendorBinarySize only returned VK_INCOMPLETE with an
@@ -244,7 +328,7 @@ void Instance::DeviceLost(const char* where) const {
             vk::DeviceFaultCountsEXT counts{};
             result = device->getFaultInfoEXT(&counts, nullptr);
             if (result != vk::Result::eSuccess) {
-                LOG_CRITICAL(Render_Vulkan, "Device fault counts: {}", vk::to_string(result));
+                note(fmt::format("Device fault counts: {}", vk::to_string(result)));
                 break;
             }
             std::vector<vk::DeviceFaultAddressInfoEXT> addresses(counts.addressInfoCount);
@@ -256,34 +340,70 @@ void Instance::DeviceLost(const char* where) const {
                 .pVendorBinaryData = binary.empty() ? nullptr : binary.data(),
             };
             result = device->getFaultInfoEXT(&counts, &info);
-            LOG_CRITICAL(Render_Vulkan, "Device fault ({}): {} ({} address, {} vendor infos, "
-                                        "{} vendor binary bytes)",
-                         vk::to_string(result), info.description.data(),
-                         counts.addressInfoCount, counts.vendorInfoCount,
-                         counts.vendorBinarySize);
+            note(fmt::format("Device fault ({}): {} ({} address, {} vendor infos, "
+                             "{} vendor binary bytes)",
+                             vk::to_string(result), info.description.data(),
+                             counts.addressInfoCount, counts.vendorInfoCount,
+                             counts.vendorBinarySize));
             for (u32 i = 0; i < addresses.size(); ++i) {
-                LOG_CRITICAL(Render_Vulkan, "  address fault: {} at {:#x} (+-{:#x})",
-                             vk::to_string(addresses[i].addressType),
-                             addresses[i].reportedAddress, addresses[i].addressPrecision);
+                note(fmt::format("  address fault: {} at {:#x} (+-{:#x})",
+                                 vk::to_string(addresses[i].addressType),
+                                 addresses[i].reportedAddress, addresses[i].addressPrecision));
             }
             for (u32 i = 0; i < vendors.size(); ++i) {
-                LOG_CRITICAL(Render_Vulkan, "  vendor fault: {} (code {:#x}, data {:#x})",
-                             vendors[i].description.data(), vendors[i].vendorFaultCode,
-                             vendors[i].vendorFaultData);
+                note(fmt::format("  vendor fault: {} (code {:#x}, data {:#x})",
+                                 vendors[i].description.data(), vendors[i].vendorFaultCode,
+                                 vendors[i].vendorFaultData));
             }
             if (result == vk::Result::eSuccess && !binary.empty()) {
-                if (FILE* f = std::fopen("bb-vendor-fault.bin", "wb")) {
+                const std::string vendor_path = base + "-vendor.bin";
+                if (FILE* f = std::fopen(vendor_path.c_str(), "wb")) {
                     std::fwrite(binary.data(), 1, binary.size(), f);
                     std::fclose(f);
-                    LOG_CRITICAL(Render_Vulkan,
-                                 "  vendor binary saved: bb-vendor-fault.bin ({} bytes)",
-                                 binary.size());
+                    note(fmt::format("  vendor binary saved: {} ({} bytes)", vendor_path,
+                                     binary.size()));
                 }
             }
         }
     }
+    // Memory state at the loss: a device lost with no fault address can be memory pressure,
+    // and that needs a different fix - so it is ruled in or out with real numbers.
+    if (supports_memory_budget) {
+        note(fmt::format("Memory at loss: {} MiB in use of {} MiB budget (VK_EXT_memory_budget)",
+                         GetDeviceMemoryUsage() >> 20, GetDeviceMemoryBudgetNow() >> 20));
+    } else {
+        const auto& memory = GetMemoryProperties();
+        for (u32 i = 0; i < memory.memoryHeapCount; ++i) {
+            note(fmt::format("  heap {}: {} MiB (no VK_EXT_memory_budget)",
+                             i, memory.memoryHeaps[i].size >> 20));
+        }
+    }
+    if (allocator != nullptr) {
+        // What VMA holds per heap: allocations against reserved blocks says how much is
+        // fragmentation and how close the loss was to running out.
+        std::array<VmaBudget, VK_MAX_MEMORY_HEAPS> heap_budgets{};
+        vmaGetHeapBudgets(allocator, heap_budgets.data());
+        const auto& memory = GetMemoryProperties();
+        for (u32 i = 0; i < memory.memoryHeapCount; ++i) {
+            const VmaBudget& heap = heap_budgets[i];
+            note(fmt::format(
+                "  heap {}: {} MiB in use by VMA ({} allocations, {} MiB allocated, in {} blocks "
+                "of {} MiB), {} MiB budget",
+                i, heap.usage >> 20, heap.statistics.allocationCount,
+                heap.statistics.allocationBytes >> 20, heap.statistics.blockCount,
+                heap.statistics.blockBytes >> 20, heap.budget >> 20));
+        }
+    }
+    if (std::FILE* file = std::fopen((base + ".txt").c_str(), "w")) {
+        std::fwrite(details.data(), 1, details.size(), file);
+        std::fclose(file);
+        LOG_CRITICAL(Render_Vulkan, "Diagnostics saved: {}.txt", base);
+    }
     GpuCheckpointsReport(*this);
     BbSettings::NoteDeviceLost();
+#ifdef _WIN32
+    WriteProcessDump("device-lost", stamp);
+#endif
     UNREACHABLE_MSG("GPU device lost");
 }
 

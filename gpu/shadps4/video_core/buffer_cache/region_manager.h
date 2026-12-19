@@ -103,7 +103,8 @@ public:
         }
         if constexpr (type == Type::CPU) {
             UpdateProtection<!enable, false>();
-        } else if (EmulatorSettings.GetReadbacksMode() == GpuReadbacksMode::Precise) {
+        } else if (EmulatorSettings.GetReadbacksMode() == GpuReadbacksMode::Precise ||
+                   WriteFenceEnabled()) {
             UpdateProtection<enable, true>();
         }
     }
@@ -194,6 +195,17 @@ public:
     }
 
     LockType lock;
+
+    /// bbport: BB_WRITE_FENCE=1 (default 0): protect pages the GPU wrote against guest reads
+    /// like Precise readbacks do, so a CPU read waits for the GPU (BufferCache::DownloadMemory
+    /// logs the wait). Tests whether stale reads of GPU output cause the device lost.
+    static bool WriteFenceEnabled() {
+        static const bool enabled = [] {
+            const char* env = std::getenv("BB_WRITE_FENCE");
+            return env != nullptr && env[0] == '1';
+        }();
+        return enabled;
+    }
 
 private:
     /**

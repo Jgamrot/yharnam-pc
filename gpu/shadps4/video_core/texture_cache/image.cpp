@@ -11,6 +11,7 @@
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/texture_cache/blit_helper.h"
 #include "video_core/texture_cache/image.h"
+#include "video_core/texture_cache/texture_cache.h"
 
 #include <vk_mem_alloc.h>
 #include <cstdio>
@@ -356,6 +357,15 @@ ImageView& Image::FindView(const ImageViewInfo& view_info, bool ensure_guest_sam
     const auto view_id = slot_image_views->insert(runtime->GetInstance(), view_info, *this);
     backing->image_view_infos.emplace_back(view_info);
     backing->image_view_ids.emplace_back(view_id);
+    // bbport: the view handle for the image event log (validation names views, not images).
+    if (const auto& view = (*slot_image_views)[view_id]; view.image_view) {
+        RecordImageViewEvent(
+            static_cast<u64>(
+                reinterpret_cast<uintptr_t>(static_cast<VkImageView>(*view.image_view))),
+            static_cast<u64>(
+                reinterpret_cast<uintptr_t>(static_cast<VkImage>(backing->image.image))),
+            image_uid, info.guest_address, info.guest_size, true);
+    }
     return (*slot_image_views)[view_id];
 }
 

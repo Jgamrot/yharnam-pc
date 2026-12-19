@@ -84,6 +84,18 @@ public:
         return stream_buffer;
     }
 
+    /// bbport: whether a buffer handed out by the cache is still one of its arenas. A binding
+    /// still sampling a destroyed arena is a device lost waiting to happen, with no fault
+    /// address from the driver.
+    bool IsLiveArena(const Buffer* buffer) const {
+        for (const Buffer& arena : arenas) {
+            if (&arena == buffer) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /// Returns minimum granularity of a sparse memory bind.
     u32 GetSparsePageShift() const noexcept {
         return block_shift;

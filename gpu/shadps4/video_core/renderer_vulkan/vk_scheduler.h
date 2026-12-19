@@ -944,6 +944,8 @@ private:
     // bbport: threaded recording
     std::unique_ptr<RecordChunk> record_chunk;
     std::vector<std::unique_ptr<RecordChunk>> full_chunks;
+    /// Chunks executed by the recorder, not yet reusable (see RecorderThread).
+    std::deque<std::unique_ptr<RecordChunk>> retired_chunks;
     std::mutex recorder_mutex;
     std::condition_variable_any recorder_cv;
     std::condition_variable_any recorder_idle_cv;
