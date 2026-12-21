@@ -252,6 +252,17 @@ private:
     void BindTextures(const Shader::Info& stage, const PreparedStage* prepared,
                       Shader::Backend::Bindings& binding, u32& write_index, bool& barrier,
                       bool on_helper = false);
+    /// bbport: a bound image checked against the real object at bind time: still alive, its
+    /// view range within it, and whether its address was just destroyed or recreated. Failures
+    /// are always logged; every fragment binding with BB_LOG_BINDINGS (1, or a shader hash).
+    void CheckImageBinding(const Shader::Info& stage, u32 index, VideoCore::ImageId image_id,
+                           const VideoCore::Image& image,
+                           const VideoCore::SubresourceRange& range, vk::ImageView view);
+    /// bbport: the same for a buffer binding: the range fits the allocation and the arena it
+    /// came from is still live.
+    void CheckBufferBinding(const Shader::Info& stage, u32 index,
+                            const VideoCore::Buffer& buffer, VAddr address, u64 offset,
+                            u64 size);
     bool BindResources(const Pipeline* pipeline);
     void BindSamplers(const Shader::Info& stage, const PreparedStage* prepared,
                       Shader::Backend::Bindings& binding, u32& write_index);
@@ -348,6 +359,7 @@ private:
     boost::container::static_vector<vk::DescriptorImageInfo, Shader::NUM_IMAGES> image_infos;
     boost::container::static_vector<vk::DescriptorBufferInfo, Shader::NUM_BUFFERS> buffer_infos;
     boost::container::static_vector<VideoCore::ImageId, Shader::NUM_IMAGES> bound_images;
+    std::atomic<bool> binding_sanity_failed{false}; ///< a binding check failed: skip the draw
     struct BoundBuffer {
         const VideoCore::Buffer* buffer;
         u64 offset;
@@ -433,6 +445,10 @@ private:
         VertexInputs<vk::DeviceSize> host_strides;
         u32 num_buffers = 0;
     } vertex_binds;
+    /// A zeroed buffer bound where a V# is null: VK_NULL_HANDLE is not a valid vertex buffer.
+    std::unique_ptr<VideoCore::Buffer> null_vertex_buffer;
+    /// The zeroed buffer, made on first use (null V#s, and BB_VERTEX_ZERO_BUFFERS=1).
+    VideoCore::Buffer* EnsureZeroVertexBuffer();
     struct IndexBind {
         vk::Buffer handle;
         u64 offset;

@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <xxhash.h>
+#include <atomic>
 #include <cmath>
 #include <mutex>
 #include <set>
+#include <unordered_map>
 #include "video_core/renderer_vulkan/ui_composition.h"
 #include "bbport_toggles.h"
 #include "video_core/renderer_vulkan/vk_frame_capture.h"
@@ -18,6 +20,7 @@
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
+#include "video_core/renderer_vulkan/vk_checkpoints.h"
 #include "video_core/renderer_vulkan/vk_indirect_draw_guard.h"
 #include "video_core/renderer_vulkan/vk_indirect_guard.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -393,6 +396,56 @@ u32 VerifyInterval() {
         return env ? static_cast<u32>(std::strtoul(env, nullptr, 10)) : 0u;
     }();
     return interval;
+}
+} // namespace
+
+namespace {
+/// bbport: BB_LOG_BINDINGS=1 (or a shader hash, hex) logs every binding of that fragment
+/// stage: handle, size and recency. Failures are logged regardless.
+const u64 log_bindings = [] {
+    const char* value = std::getenv("BB_LOG_BINDINGS");
+    return value != nullptr && value[0] != '\0' ? std::strtoull(value, nullptr, 16) : 0;
+}();
+
+/// The shader whose bindings get the descriptor snapshot and the stress churn: the composite
+/// pass by default (BB_SNAPSHOT_SHADER, a fragment shader hash in hex).
+u64 SnapshotShader() {
+    static const u64 hash = [] {
+        const char* value = std::getenv("BB_SNAPSHOT_SHADER");
+        return value != nullptr && value[0] != '\0' ? std::strtoull(value, nullptr, 16)
+                                                   : 0x8c13b984ull;
+    }();
+    return hash;
+}
+
+/// "No event in the ring" for the snapshot's events-ago fields.
+u32 EventsAgo(u64 events_ago) {
+    return events_ago == 0 ? ~0u : static_cast<u32>(std::min<u64>(events_ago, ~0u - 1));
+}
+
+bool LogBindings(const Shader::Info& stage) {
+    return log_bindings != 0 && (log_bindings == 1 || stage.pgm_hash == log_bindings);
+}
+
+/// bbport sanity: the largest count a draw or dispatch may carry. Bloodborne's draws are far
+/// below it (~10^5); 2^24 leaves two orders of magnitude of headroom so a real draw is never
+/// skipped, and still catches a misread register or a wrapped 0xFFFFFFFF. BB_SANITY_LIMIT
+/// overrides it.
+u64 SanityLimit() {
+    static const u64 limit = [] {
+        const char* value = std::getenv("BB_SANITY_LIMIT");
+        return value != nullptr && value[0] != '\0' ? std::strtoull(value, nullptr, 10)
+                                                    : u64{1} << 24;
+    }();
+    return limit;
+}
+
+/// The shader pair hash of a graphics pipeline, as the draw checkpoint line uses it.
+u64 GraphicsShaderHash(const GraphicsPipeline* pipeline) {
+    const auto& stages = pipeline->GetStages();
+    const auto* vs = stages[u32(Shader::SwStage::Vertex)];
+    const auto* ps = stages[u32(Shader::SwStage::Fragment)];
+    return (vs ? vs->pgm_hash : 0) ^ (ps ? (u64(ps->pgm_hash) << 32) : 0);
 }
 } // namespace
 
@@ -990,6 +1043,20 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         scheduler.PopPendingOperations();
     }
     const auto& regs = Regs();
+    // bbport sanity (SanityLimit): a count far outside what the game can draw is a corrupted
+    // register or a broken stream, and recording it can hang the GPU. Logged to the trail
+    // (vk_checkpoints.h) with the draw number and shader, the draw skipped.
+    const u32 draw_instance_count = regs.num_instances.NumInstances();
+    if (regs.num_indices > SanityLimit() || draw_instance_count > SanityLimit()) {
+        const bool bad_indices = regs.num_indices > SanityLimit();
+        const u32 value = bad_indices ? regs.num_indices : draw_instance_count;
+        const u64 shader = GraphicsShaderHash(pipeline);
+        GpuCheckpointSanity(bad_indices ? 0 : 1, value, shader);
+        LOG_CRITICAL(Render_Vulkan, "Sanity: draw skipped ({} = {}, limit {}), shader {:016x}",
+                     bad_indices ? "index/vertex count" : "instance count", value, SanityLimit(),
+                     shader);
+        return;
+    }
     // bbport: the pass copying a finished frame to a display buffer; the previous draw's
     // target is that frame.
     if (camera_motion->Enabled() && regs.color_buffers[0] &&
@@ -1022,6 +1089,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     // bbport: vertex and index buffers are resolved while the helper binds textures (their
     // commands are recorded after BeginRendering, as before).
     draw_inputs = {pipeline, draw_prepared, index_offset, is_indexed, true, false};
+    const size_t bound_targets = bound_images.size(); // render targets come before textures
     const bool bound = BindResources(pipeline);
     bind_prepared = nullptr; // indirect draws and dispatches bind without prepared sharps
     const bool inputs_resolved = draw_inputs.resolved;
@@ -1155,7 +1223,69 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     const u32 num_instances = regs.num_instances.NumInstances();
     const u32 first_vertex = vertex_offset;
     const u32 first_instance = instance_offset;
+    const auto* ps_stage = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+    const u64 draw_hash = vs_info.pgm_hash ^ (u64(ps_stage ? ps_stage->pgm_hash : 0) << 32);
+    // The guest-side identity of the draw: the mesh it reads. A hang then names a place in
+    // the game's memory, not only a shader hash.
+    const VAddr guest_mesh = is_indexed ? regs.index_base_address.Address<VAddr>() : 0;
+    // The first vertex buffer the draw reads (vk_checkpoints.h): a hang on vertex fetch can
+    // then be checked against the real buffer's size and the offset the draw uses.
+    VAddr guest_vertex = 0;
+    u32 vertex_stride = 0;
+    u64 vertex_size = 0;
+    for (const auto& resource : vs_info.buffers) {
+        if (resource.IsSpecial()) {
+            continue;
+        }
+        const auto buffer = resource.GetSharp(vs_info);
+        if (!buffer.Valid()) {
+            continue;
+        }
+        guest_vertex = buffer.base_address;
+        vertex_stride = buffer.GetStride();
+        vertex_size = buffer.GetSize();
+        break;
+    }
+    // bbport stress (BB_STRESS_RECREATE=1, BB_STRESS_INTERVAL, default 10): every N composite
+    // draws, the images this draw samples are destroyed and recreated under the descriptors
+    // just written for them - the stale-descriptor crash, on purpose. Nothing when unset.
+    static const bool stress_recreate = [] {
+        const char* value = std::getenv("BB_STRESS_RECREATE");
+        return value != nullptr && value[0] == '1';
+    }();
+    static const u32 stress_interval = [] {
+        const char* value = std::getenv("BB_STRESS_INTERVAL");
+        return value != nullptr && value[0] != '\0'
+                   ? static_cast<u32>(std::max(1L, std::strtol(value, nullptr, 10)))
+                   : 10u;
+    }();
+    static const bool stress_sync = [] {
+        const char* value = std::getenv("BB_STRESS_SYNC");
+        return value != nullptr && value[0] == '1';
+    }();
+    static std::atomic<u64> stress_draws{0};
+    bool stress_this_draw = false;
+    if (stress_recreate && ps_stage != nullptr && ps_stage->pgm_hash == SnapshotShader() &&
+        bound_images.size() > bound_targets &&
+        stress_draws.fetch_add(1, std::memory_order_relaxed) % stress_interval == 0) {
+        const u32 salt = static_cast<u32>(stress_draws.load(std::memory_order_relaxed));
+        const u32 done = texture_cache.StressRecreate(
+            std::span<const VideoCore::ImageId>{bound_images.data() + bound_targets,
+                                               bound_images.size() - bound_targets},
+            salt);
+        stress_this_draw = done != 0;
+        if (done != 0) {
+            LOG_WARNING(Render_Vulkan, "Stress: recreated {} sampled image(s) of the composite",
+                        done);
+        }
+    }
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+        // Diagnostic only: the spec allows vkCmdSetCheckpointNV outside render passes, but this
+        // driver executes markers inside them too, and a hung draw has to be named.
+        GpuCheckpointGuest(cmdbuf, guest_mesh, false, index_offset);
+        GpuCheckpointVertex(cmdbuf, guest_vertex, vertex_stride, first_vertex, vertex_size);
+        GpuCheckpoint(cmdbuf, CheckpointKind::Draw, num_indices, num_instances, is_indexed,
+                      draw_hash);
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
         if (is_indexed) {
             cmdbuf.drawIndexed(num_indices, num_instances, 0, s32(first_vertex), first_instance);
@@ -1163,6 +1293,11 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             cmdbuf.draw(num_indices, num_instances, first_vertex, first_instance);
         }
     });
+    if (stress_this_draw && stress_sync) {
+        // Forced sync after the composite draw (BB_STRESS_SYNC=1): a loss lands on this draw
+        // instead of a few commands later.
+        scheduler.Finish();
+    }
     if (FrameCapture::Active()) {
         const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
         FrameCapture::Draw(vs_info.pgm_hash, ps ? ps->pgm_hash : 0, num_indices, num_instances);
@@ -1243,6 +1378,20 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
         BindIndexBuffer();
     }
 
+    // bbport sanity: the indirect envelope. The argument values themselves are read on the
+    // GPU, where the indirect guard already checks them; this catches a corrupt max count or
+    // an args range outside the mapping before it is recorded.
+    if (max_count > SanityLimit() || !memory->IsValidGpuMapping(indirect.args, 0) ||
+        memory->ClampRangeSize(indirect.args, stride * max_count) != stride * max_count) {
+        const bool bad_count = max_count > SanityLimit();
+        GpuCheckpointSanity(bad_count ? 2 : 4, bad_count ? max_count : static_cast<u32>(indirect.args),
+                            GraphicsShaderHash(pipeline));
+        LOG_CRITICAL(Render_Vulkan,
+                     "Sanity: indirect draw skipped (max count {}, args {:#x}, {} bytes, limit "
+                     "{})",
+                     max_count, indirect.args, stride * max_count, SanityLimit());
+        return;
+    }
     const auto [buffer, base] =
         buffer_cache.ObtainBuffer(indirect.args, stride * max_count, false);
     needs_barrier |= runtime.IsBufferAccessed(buffer, base, stride * max_count);
@@ -1293,7 +1442,14 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     const vk::Pipeline handle = pipeline->Handle();
     const vk::Buffer counts = count_address != 0 ? count_buffer->Handle() : vk::Buffer{};
     const u64 counts_offset = count_address != 0 ? count_offset : 0;
+    const auto* indirect_ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+    const u64 indirect_hash =
+        pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash ^
+        (u64(indirect_ps ? indirect_ps->pgm_hash : 0) << 32);
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+        GpuCheckpointGuest(cmdbuf, indirect.args, false);
+        GpuCheckpoint(cmdbuf, CheckpointKind::DrawIndirect, max_count, stride, is_indexed,
+                      indirect_hash);
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
         if (is_indexed) {
             if (counts) {
@@ -1342,6 +1498,17 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     const auto& cs_program = CsRegs();
 
     const auto& cs = pipeline->GetStage(Shader::SwStage::Compute);
+    // bbport sanity (SanityLimit): the same for a dispatch's group counts.
+    if (cs_program.dim_x > SanityLimit() || cs_program.dim_y > SanityLimit() ||
+        cs_program.dim_z > SanityLimit()) {
+        const u32 value = std::max({cs_program.dim_x, cs_program.dim_y, cs_program.dim_z});
+        GpuCheckpointSanity(3, value, cs.pgm_hash);
+        LOG_CRITICAL(Render_Vulkan,
+                     "Sanity: dispatch skipped (groups {}x{}x{}, limit {}), shader {:016x}",
+                     cs_program.dim_x, cs_program.dim_y, cs_program.dim_z, SanityLimit(),
+                     cs.pgm_hash);
+        return;
+    }
     // After the resource binding: its transfers (image uploads, downloads) mark themselves.
     const auto mark = [&] {
         if (auto* profiler = GpuProfiler::Get()) {
@@ -1372,12 +1539,17 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
 
     const vk::Pipeline handle = pipeline->Handle();
     const u32 dim_x = cs_program.dim_x, dim_y = cs_program.dim_y, dim_z = cs_program.dim_z;
+    const u64 checkpoint_hash = cs.pgm_hash;
+    const VAddr cs_address = cs_program.address;
     if (FrameCapture::Active()) {
         FrameCapture::Dispatch(cs.pgm_hash, dim_x, dim_y, dim_z);
     }
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+        GpuCheckpointGuest(cmdbuf, cs_address, true);
+        GpuCheckpoint(cmdbuf, CheckpointKind::Dispatch, dim_x, dim_y, dim_z, checkpoint_hash);
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, handle);
         cmdbuf.dispatch(dim_x, dim_y, dim_z);
+        GpuCheckpoint(cmdbuf, CheckpointKind::Done, dim_x, dim_y, dim_z, checkpoint_hash);
     });
     DebugState.IncDispatch();
 
@@ -1434,9 +1606,13 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
     pipeline->BindResources(set_writes, push_data);
 
     const vk::Pipeline handle = pipeline->Handle();
+    const u64 checkpoint_hash = pipeline->GetStage(Shader::SwStage::Compute).pgm_hash;
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+        GpuCheckpointGuest(cmdbuf, address, true);
+        GpuCheckpointDispatchIndirect(cmdbuf, args, args_offset, checkpoint_hash);
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, handle);
         cmdbuf.dispatchIndirect(args, args_offset);
+        GpuCheckpoint(cmdbuf, CheckpointKind::Done, 0, 0, 0, checkpoint_hash);
     });
     DebugState.IncDispatch();
 
@@ -1589,6 +1765,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
         return false;
     }
 
+    binding_sanity_failed.store(false, std::memory_order_relaxed);
     set_write_index = 0;
     set_writes.clear();
     buffer_infos.clear();
@@ -1712,6 +1889,9 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
         fault_process_pending = true;
     }
 
+    if (binding_sanity_failed.load(std::memory_order_relaxed)) {
+        return false; // the draw is skipped, as for any other failed bind
+    }
     return true;
 }
 
@@ -1720,12 +1900,124 @@ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline, const Prepa
     EmitVertexBuffers();
 }
 
+// bbport: the V#s can be rewritten by the game between our read and the driver's, so a
+// descriptor can carry a stride past the device's limit, a divisor the step-rate registers
+// never meant, or a format the device cannot fetch. setVertexInputEXT with such a descriptor
+// hung the GPU (the marker before it completed, the one after never ran), so every descriptor
+// is kept inside what the device reports, and the changes are said.
+static bool VertexFormatSupported(vk::PhysicalDevice device, vk::Format format) {
+    static std::mutex mutex;
+    static std::unordered_map<u32, bool> known;
+    std::scoped_lock lock{mutex};
+    const auto [it, inserted] = known.try_emplace(
+        u32(format), !!(device.getFormatProperties(format).bufferFeatures &
+                        vk::FormatFeatureFlagBits::eVertexBuffer));
+    return it->second;
+}
+
+static void SanitizeVertexInputs(VertexInputs<vk::VertexInputBindingDescription2EXT>& bindings,
+                                VertexInputs<vk::VertexInputAttributeDescription2EXT>& attributes,
+                                vk::PhysicalDevice device, const vk::PhysicalDeviceLimits& limits,
+                                u32 max_divisor) {
+    static std::atomic<u32> reported{0};
+    const auto note = [](const char* what, u32 value, u32 limit) {
+        if (reported.fetch_add(1, std::memory_order_relaxed) < 8) {
+            std::printf("Vertex input: %s %u over the device's %u: clamped\n", what, value, limit);
+        }
+    };
+    for (auto& b : bindings) {
+        if (b.binding >= limits.maxVertexInputBindings) {
+            note("binding", b.binding, limits.maxVertexInputBindings - 1);
+            b.binding = limits.maxVertexInputBindings - 1;
+        }
+        if (b.stride > limits.maxVertexInputBindingStride) {
+            note("stride", b.stride, limits.maxVertexInputBindingStride);
+            b.stride = limits.maxVertexInputBindingStride;
+        }
+        if (b.inputRate == vk::VertexInputRate::eInstance && b.divisor > max_divisor) {
+            note("divisor", b.divisor, max_divisor);
+            b.divisor = max_divisor;
+        }
+    }
+    const auto dropped = std::remove_if(attributes.begin(), attributes.end(),
+                                       [&](const vk::VertexInputAttributeDescription2EXT& a) {
+        if (a.format == vk::Format::eUndefined) {
+            note("attribute format UNDEFINED at location", a.location, 0);
+            return true;
+        }
+        if (!VertexFormatSupported(device, a.format)) {
+            note("attribute format without vertex fetch (location)", a.location, u32(a.format));
+            return true;
+        }
+        if (a.location >= limits.maxVertexInputAttributes) {
+            note("attribute location", a.location, limits.maxVertexInputAttributes - 1);
+            return true;
+        }
+        if (a.offset > limits.maxVertexInputAttributeOffset) {
+            note("attribute offset", a.offset, limits.maxVertexInputAttributeOffset);
+            return true;
+        }
+        const bool bound = std::ranges::any_of(bindings, [&](const auto& b) {
+            return b.binding == a.binding && (b.stride == 0 || a.offset < b.stride);
+        });
+        if (!bound) {
+            note("attribute with no usable binding", a.binding, 0);
+            return true;
+        }
+        return false;
+    });
+    attributes.erase(dropped, attributes.end());
+    // One attribute per location (the device reads the last one otherwise).
+    std::ranges::sort(attributes, {}, &vk::VertexInputAttributeDescription2EXT::location);
+    const auto duplicates = std::ranges::unique(
+        attributes, {}, &vk::VertexInputAttributeDescription2EXT::location);
+    attributes.erase(duplicates.begin(), duplicates.end());
+}
+
+VideoCore::Buffer* Rasterizer::EnsureZeroVertexBuffer() {
+    if (!null_vertex_buffer) {
+        null_vertex_buffer = std::make_unique<VideoCore::Buffer>(
+            instance, 0, 64 * 1024, VideoCore::MemoryType::HostCached, "Null vertex buffer");
+        std::memset(null_vertex_buffer->mapped_data.data(), 0,
+                    null_vertex_buffer->mapped_data.size());
+        null_vertex_buffer->Flush(0, null_vertex_buffer->mapped_data.size());
+    }
+    return null_vertex_buffer.get();
+}
+
 void Rasterizer::EmitVertexBuffers() {
     // bbport: only the used entries go into the recording chunk (the static vectors hold 32 of
     // each: ~3 KiB copied per draw).
     auto& v = vertex_binds;
     const bool dynamic_input = instance.IsVertexInputDynamicState();
+    if (dynamic_input) {
+        static const auto [limits, max_divisor] = [&] {
+            const auto props = instance.GetPhysicalDevice().getProperties2<
+                vk::PhysicalDeviceProperties2,
+                vk::PhysicalDeviceVertexAttributeDivisorPropertiesEXT>();
+            return std::pair{
+                props.get<vk::PhysicalDeviceProperties2>().properties.limits,
+                props.get<vk::PhysicalDeviceVertexAttributeDivisorPropertiesEXT>()
+                    .maxVertexAttribDivisor};
+        }();
+        SanitizeVertexInputs(v.bindings, v.attributes, instance.GetPhysicalDevice(), limits,
+                             max_divisor);
+    }
     const u32 num_buffers = v.num_buffers;
+    // BB_VERTEX_ZERO_BUFFERS=1: every vertex buffer is the zero buffer. The picture is wrong
+    // on purpose: if the hang stops, the bound data or a buffer handle is the cause.
+    static const bool zero_vertex_buffers = [] {
+        const char* value = std::getenv("BB_VERTEX_ZERO_BUFFERS");
+        return value && value[0] == '1';
+    }();
+    if (zero_vertex_buffers && num_buffers != 0) {
+        const vk::Buffer zero = EnsureZeroVertexBuffer()->Handle();
+        for (u32 i = 0; i < num_buffers; ++i) {
+            v.host_buffers[i] = zero;
+            v.host_offsets[i] = 0;
+            v.host_sizes[i] = 0;
+        }
+    }
     scheduler.ReserveRecordData(
         v.bindings.size() * sizeof(v.bindings[0]) + v.attributes.size() * sizeof(v.attributes[0]) +
         num_buffers * (sizeof(vk::Buffer) + 3 * sizeof(vk::DeviceSize)) + 128);
@@ -1925,23 +2217,45 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
     auto& host_sizes = v.host_sizes;
     auto& host_strides = v.host_strides;
     u32 stream_with_memory = 0;
+    // A valid buffer to bind where there is none: zeros, which is what a null V# reads.
+    // VK_NULL_HANDLE is not a valid vertex buffer, and a draw using it hung the GPU.
+    const auto bind_zero_buffer = [&] {
+        host_buffers.emplace_back(EnsureZeroVertexBuffer()->Handle());
+        host_offsets.push_back(0);
+        host_sizes.push_back(0);
+    };
     for (const auto& buffer : guest_buffers) {
-        if (buffer.base_address != 0 && buffer.GetSize() > 0) {
-            const auto host_buffer_info =
-                ready ? ranges_merged.begin() + ready->range_index[stream_with_memory++]
-                      : std::ranges::find_if(ranges_merged, [&](const BufferRange& range) {
-                            return buffer.base_address >= range.base_address &&
-                                   buffer.base_address < range.end_address;
-                        });
-            ASSERT(host_buffer_info != ranges_merged.cend());
-            host_buffers.emplace_back(host_buffer_info->buffer->Handle());
-            host_offsets.push_back(host_buffer_info->offset + buffer.base_address -
-                                   host_buffer_info->base_address);
-        } else {
-            host_buffers.emplace_back(VK_NULL_HANDLE);
-            host_offsets.push_back(0);
+        const bool has_memory = buffer.base_address != 0 && buffer.GetSize() > 0;
+        auto host_buffer_info = ranges_merged.cend();
+        if (has_memory) {
+            if (ready) {
+                // A prepared range index is trusted only while it is in range: a stale one
+                // used to offset past the vector into a garbage buffer handle.
+                if (ready->range_index[stream_with_memory] < ranges_merged.size()) {
+                    host_buffer_info = ranges_merged.begin() + ready->range_index[stream_with_memory];
+                }
+                ++stream_with_memory;
+            } else {
+                host_buffer_info = std::ranges::find_if(ranges_merged, [&](const BufferRange& range) {
+                    return buffer.base_address >= range.base_address &&
+                           buffer.base_address < range.end_address;
+                });
+            }
         }
-        host_sizes.push_back(buffer.GetSize());
+        if (host_buffer_info == ranges_merged.cend()) {
+            bind_zero_buffer();
+        } else {
+            const u64 buffer_size = host_buffer_info->buffer->SizeBytes();
+            u64 offset = host_buffer_info->offset + buffer.base_address -
+                         host_buffer_info->base_address;
+            if (offset >= buffer_size) {
+                // A stale V# can point outside what was obtained: bind the start, never past.
+                offset = 0;
+            }
+            host_buffers.emplace_back(host_buffer_info->buffer->Handle());
+            host_offsets.push_back(offset);
+            host_sizes.push_back(std::min<u64>(buffer.GetSize(), buffer_size - offset));
+        }
         host_strides.push_back(Shader::Gcn::GetVertexInputFormat(buffer).stride);
     }
     NoteNullVertexInputs(pipeline, {guest_buffers.data(), guest_buffers.size()});
@@ -1955,6 +2269,9 @@ void Rasterizer::BindIndexBuffer(u32 index_offset) {
 }
 
 void Rasterizer::EmitIndexBuffer() {
+    if (!index_bind.handle) {
+        return; // never bind a null index buffer
+    }
     scheduler.Record([handle = index_bind.handle, offset = index_bind.offset,
                       size = index_bind.size, type = index_bind.type,
                       maint5 = instance.IsMaintenance5Supported()](vk::CommandBuffer cmdbuf) {
@@ -1989,7 +2306,9 @@ void Rasterizer::ResolveIndexBuffer(u32 index_offset) {
         needs_barrier |= runtime.IsBufferAccessed(buffer, offset, index_buffer_size);
         index_buffer = buffer->Handle();
         buffer_offset = offset;
-    } else if (!instance.IsMaintenance6Supported()) {
+    } else {
+        // No guest index data: bind the port's null index buffer. A null handle is not a
+        // valid index buffer, with maintenance 6 or without it (a draw using it hung once).
         const auto* null_buffer = buffer_cache.GetNullIndexBuffer();
         index_buffer_size = static_cast<u32>(null_buffer->SizeBytes());
         needs_barrier |= runtime.IsBufferAccessed(null_buffer, 0, index_buffer_size);
@@ -2172,10 +2491,122 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
     return true;
 }
 
+void Rasterizer::CheckImageBinding(const Shader::Info& stage, u32 index,
+                                   VideoCore::ImageId image_id, const VideoCore::Image& image,
+                                   const VideoCore::SubresourceRange& range,
+                                   vk::ImageView view) {
+    const bool alive = texture_cache.TryGetImage(image_id, image.image_uid) != nullptr;
+    const u32 levels = image.info.resources.levels;
+    const u32 layers = image.info.resources.layers;
+    const bool fits = range.base.level + range.extent.levels <= levels &&
+                      range.base.layer + range.extent.layers <= layers;
+    if (alive && view != VK_NULL_HANDLE && fits && !LogBindings(stage) &&
+        stage.pgm_hash != SnapshotShader()) {
+        return; // the common case: nothing to say, and the event ring scan is the costly part
+    }
+    const auto activity = texture_cache.RecentActivityFor(image.info.guest_address,
+                                                          image.info.guest_size);
+    // uid 0: not initialized (an undefined format, no memory) - no identity to compare.
+    const bool churn = image.image_uid != 0 &&
+                       ((activity.created_uid != 0 && activity.created_uid != image.image_uid) ||
+                        (activity.destroyed_uid != 0 &&
+                         activity.destroyed_uid != image.image_uid));
+    const u64 handle = static_cast<u64>(reinterpret_cast<uintptr_t>(static_cast<VkImageView>(view)));
+    if (stage.pgm_hash == SnapshotShader()) {
+        // The descriptor snapshot (vk_checkpoints.h): every sampled image of the composite,
+        // with what is behind it and how recently that was created or destroyed.
+        const u64 image_handle =
+            image.backing
+                ? static_cast<u64>(reinterpret_cast<uintptr_t>(
+                      static_cast<VkImage>(image.backing->image.image)))
+                : 0;
+        const u64 packed_range = u64(range.base.level) | (u64(range.extent.levels) << 16) |
+                                 (u64(range.base.layer) << 32) | (u64(range.extent.layers) << 48);
+        GpuCheckpointSnapshot(index, handle, image_handle, image.info.guest_size, packed_range,
+                              EventsAgo(activity.created_uid != 0 ? activity.created_events_ago : 0),
+                              EventsAgo(activity.destroyed_uid != 0 ? activity.destroyed_events_ago
+                                                                   : 0),
+                              true);
+    }
+    if (!alive || view == VK_NULL_HANDLE || !fits) {
+        if (stage.pgm_hash == SnapshotShader()) {
+            binding_sanity_failed.store(true, std::memory_order_relaxed);
+        }
+        static std::atomic<u32> logged{0};
+        const u32 n = logged.fetch_add(1, std::memory_order_relaxed);
+        if (n < 16 || n % 4096 == 0) {
+            LOG_CRITICAL(Render_Vulkan,
+                         "Binding check: {} image {} (uid {}) at {:#x} {} bytes, view {:#x}: alive "
+                         "{}, mip {}+{} of {}, layer {}+{} of {}, destroyed {} events ago (uid {}), "
+                         "created {} events ago (uid {}); {} logged",
+                         stage.hw_stage, index, image.image_uid, image.info.guest_address,
+                         image.info.guest_size, handle, alive, range.base.level,
+                         range.extent.levels, levels, range.base.layer, range.extent.layers,
+                         layers, activity.destroyed_events_ago, activity.destroyed_uid,
+                         activity.created_events_ago, activity.created_uid, n + 1);
+        }
+    } else if (churn) {
+        LOG_WARNING(Render_Vulkan,
+                    "Binding check: {} image {} (uid {}) at {:#x}: destroyed {} events ago (uid "
+                    "{}), created {} events ago (uid {})",
+                    stage.hw_stage, index, image.image_uid, image.info.guest_address,
+                    activity.destroyed_events_ago, activity.destroyed_uid,
+                    activity.created_events_ago, activity.created_uid);
+    } else if (LogBindings(stage)) {
+        LOG_INFO(Render_Vulkan,
+                 "Binding check: {} image {} ok: handle {:#x}, {} bytes at {:#x}, mip {}+{} of {}, "
+                 "layer {}+{} of {}, created {} events ago",
+                 stage.hw_stage, index, handle, image.info.guest_size, image.info.guest_address,
+                 range.base.level, range.extent.levels, levels, range.base.layer,
+                 range.extent.layers, layers, activity.created_events_ago);
+    }
+}
+
+void Rasterizer::CheckBufferBinding(const Shader::Info& stage, u32 index,
+                                    const VideoCore::Buffer& buffer, VAddr address,
+                                    u64 offset, u64 size) {
+    const u64 buffer_size = buffer.SizeBytes();
+    const bool fits = offset <= buffer_size && size <= buffer_size - offset;
+    const bool handle_ok = buffer.Handle() != VK_NULL_HANDLE;
+    const bool wants_info = LogBindings(stage) || stage.pgm_hash == SnapshotShader();
+    if (fits && handle_ok && !wants_info) {
+        return; // the common case: nothing to say, and the arena scan is the costly part
+    }
+    const bool alive = buffer_cache.IsLiveArena(&buffer);
+    const u64 handle =
+        static_cast<u64>(reinterpret_cast<uintptr_t>(static_cast<VkBuffer>(buffer.Handle())));
+    if (stage.pgm_hash == SnapshotShader()) {
+        const auto activity = VideoCore::RecentBufferActivityFor(address, size);
+        GpuCheckpointSnapshot(index, handle, address, size, offset,
+                              EventsAgo(activity.created_events_ago),
+                              EventsAgo(activity.destroyed_events_ago), false);
+    }
+    if (!alive || buffer.Handle() == VK_NULL_HANDLE || !fits) {
+        if (stage.pgm_hash == SnapshotShader()) {
+            binding_sanity_failed.store(true, std::memory_order_relaxed);
+        }
+        static std::atomic<u32> logged{0};
+        const u32 n = logged.fetch_add(1, std::memory_order_relaxed);
+        if (n < 16 || n % 4096 == 0) {
+            LOG_CRITICAL(Render_Vulkan,
+                         "Binding check: {} buffer {} at {:#x}: handle {:#x}, {} bytes at offset "
+                         "{} of {}, arena alive {}; {} logged",
+                         stage.hw_stage, index, address, handle, size, offset, buffer_size,
+                         alive, n + 1);
+        }
+    } else if (LogBindings(stage)) {
+        LOG_INFO(Render_Vulkan,
+                 "Binding check: {} buffer {} ok: handle {:#x}, at {:#x}, {} bytes at offset {} "
+                 "of {}",
+                 stage.hw_stage, index, handle, address, size, offset, buffer_size);
+    }
+}
+
 void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* prepared,
                              Shader::Backend::Bindings& binding,
                              Shader::PushData& push_data, u32& write_index) {
     const u64 alignment = instance.StorageMinAlignment();
+    const u32 first_buffer_info = static_cast<u32>(buffer_infos.size());
     for (u32 buffer_index = 0; buffer_index < stage.buffers.size(); ++buffer_index) {
         const auto& desc = stage.buffers[buffer_index];
         const RingBinding* ring = num_ring_stages ? FindRingBinding(stage, buffer_index) : nullptr;
@@ -2284,6 +2715,8 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                 push_data.AddOffset(binding.buffer, adjust);
                 buffer_infos.emplace_back(buffer->Handle(), offset_aligned, size + adjust);
                 bound_buffers.emplace_back(buffer, offset, size, desc.is_written);
+                CheckBufferBinding(stage, binding.buffer, *buffer, vsharp.base_address, offset,
+                                   size);
                 if (desc.is_written) {
                     // Raw storage-buffer writes can also make an aliased cached image stale.
                     texture_cache.InvalidateMemoryFromGPU(vsharp.base_address, size);
@@ -2300,6 +2733,22 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
         set_write.descriptorType = vk::DescriptorType::eStorageBuffer;
         set_write.pBufferInfo = &buffer_infos.back();
         ++binding.buffer;
+    }
+
+    if (stage.pgm_hash == SnapshotShader()) {
+        // The composite pass's buffer count: a null descriptor can be a legitimately empty
+        // binding, so it is said, not skipped.
+        u32 null_buffers = 0;
+        for (u32 i = first_buffer_info; i < buffer_infos.size(); ++i) {
+            if (buffer_infos[i].buffer == VK_NULL_HANDLE) {
+                ++null_buffers;
+            }
+        }
+        if (null_buffers != 0) {
+            GpuCheckpointSanity(6, null_buffers, stage.pgm_hash);
+            LOG_WARNING(Render_Vulkan, "Sanity: composite binds {} buffer(s), {} null",
+                        static_cast<u32>(buffer_infos.size()) - first_buffer_info, null_buffers);
+        }
     }
 }
 
@@ -2585,6 +3034,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                 // bbport: the display pass reads the upscaled frame (scaled presets).
                 upscaler->RedirectSampled(image_id, image_view.info, view, layout);
             }
+            CheckImageBinding(stage, binding_index, image_id, image, desc.view_info.range, view);
             image_infos.emplace_back(VK_NULL_HANDLE, view, layout);
             if (set_ok && binding_index < resolved.size()) {
                 resolved[binding_index] = {image_id, *image_view.image_view, image.backing,
@@ -2620,6 +3070,24 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
         image_info_idx += array_size;
         image_binding_idx += array_size;
         binding.unified += array_size;
+    }
+
+    if (stage.pgm_hash == SnapshotShader()) {
+        // The composite pass's descriptor count: a null sampled image means the shader reads a
+        // descriptor that was never filled - a hang or a fault, never a valid draw.
+        u32 null_images = 0;
+        for (u32 i = first_image_idx; i < image_infos.size(); ++i) {
+            if (image_infos[i].imageView == VK_NULL_HANDLE) {
+                ++null_images;
+            }
+        }
+        if (null_images != 0) {
+            GpuCheckpointSanity(6, null_images, stage.pgm_hash);
+            LOG_CRITICAL(Render_Vulkan,
+                         "Sanity: composite binds {} image(s), {} null: draw skipped",
+                         static_cast<u32>(image_infos.size()) - first_image_idx, null_images);
+            binding_sanity_failed.store(true, std::memory_order_relaxed);
+        }
     }
 
     BindSamplers(stage, prepared, binding, write_index);

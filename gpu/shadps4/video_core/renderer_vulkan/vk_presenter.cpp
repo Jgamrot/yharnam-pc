@@ -33,6 +33,7 @@
 #include <iomanip>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <sstream>
 #include <system_error>
@@ -102,8 +103,12 @@ bool CanBlitToSwapchain(const vk::PhysicalDevice physical_device, vk::Format for
 
 static vk::Rect2D FitImage(s32 frame_width, s32 frame_height, s32 swapchain_width,
                            s32 swapchain_height) {
-    float frame_aspect = static_cast<float>(frame_width) / frame_height;
-    float swapchain_aspect = static_cast<float>(swapchain_width) / swapchain_height;
+    frame_width = std::max(frame_width, 1);
+    frame_height = std::max(frame_height, 1);
+    swapchain_width = std::max(swapchain_width, 1);
+    swapchain_height = std::max(swapchain_height, 1);
+    float frame_aspect = static_cast<float>(frame_width) / static_cast<float>(frame_height);
+    float swapchain_aspect = static_cast<float>(swapchain_width) / static_cast<float>(swapchain_height);
 
     u32 dst_width = swapchain_width;
     u32 dst_height = swapchain_height;
@@ -114,6 +119,9 @@ static vk::Rect2D FitImage(s32 frame_width, s32 frame_height, s32 swapchain_widt
         dst_width = static_cast<s32>(swapchain_height * frame_aspect);
     }
 
+    // The fit can round to zero for a tiny swapchain; a zero-extent blit is invalid.
+    dst_width = std::max<u32>(dst_width, 1);
+    dst_height = std::max<u32>(dst_height, 1);
     const s32 offset_x = (swapchain_width - dst_width) / 2;
     const s32 offset_y = (swapchain_height - dst_height) / 2;
 
@@ -355,6 +363,34 @@ void Presenter::RecreateFrame(Frame* frame, u32 width, u32 height) {
     frame->is_hdr = swapchain.GetHDR();
 }
 
+// bbport: in vk_instance.cpp: a dump with every thread, while the process is stuck.
+void WriteProcessDump(const char* tag, const char* stamp = nullptr);
+
+namespace {
+// bbport: a fence wait that never ends takes the whole game with it (the driver reports the
+// loss only when it gives up), the same watchdog vk_semaphore.cpp uses: wait in 10 s steps,
+// say what is waited for, and after 30 s write a dump with every thread. Only a timeout is
+// retried; device loss is reported at once.
+void WaitPresentFence(Instance& instance, vk::Fence fence, const char* what) {
+    constexpr u64 WatchdogStepNs = 10'000'000'000ULL;
+    u32 steps = 0;
+    vk::Result result;
+    while ((result = instance.GetDevice().waitForFences(fence, false, WatchdogStepNs)) ==
+           vk::Result::eTimeout) {
+        ++steps;
+        LOG_CRITICAL(Render_Vulkan, "Present wait watchdog: {} not signaled after {} s", what,
+                     steps * 10u);
+        if (steps >= 3) {
+            static std::once_flag once;
+            std::call_once(once, [] { WriteProcessDump("present-wait"); });
+        }
+    }
+    if (result != vk::Result::eSuccess) {
+        instance.DeviceLost(what);
+    }
+}
+} // namespace
+
 Frame* Presenter::PrepareLastFrame() {
     if (last_submit_frame == nullptr) {
         return nullptr;
@@ -362,19 +398,7 @@ Frame* Presenter::PrepareLastFrame() {
 
     Frame* frame = last_submit_frame;
 
-    while (true) {
-        vk::Result result = instance.GetDevice().waitForFences(frame->present_done, false,
-                                                               std::numeric_limits<u64>::max());
-        if (result == vk::Result::eSuccess) {
-            break;
-        }
-        if (result == vk::Result::eTimeout) {
-            continue;
-        }
-        if (result == vk::Result::eErrorDeviceLost) {
-            instance.DeviceLost("waiting for a frame");
-        }
-    }
+    WaitPresentFence(instance, frame->present_done, "the last submitted frame");
 
     auto& scheduler = flip_scheduler;
     scheduler.EndRendering();
@@ -392,7 +416,8 @@ Frame* Presenter::PrepareLastFrame() {
         vk::ImageMemoryBarrier2{.srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
                                 .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentRead,
                                 .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-                                .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
+                                .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite |
+                                                 vk::AccessFlagBits2::eColorAttachmentRead,
                                 .oldLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
                                 .newLayout = vk::ImageLayout::eGeneral,
                                 .image = frame->image,
@@ -495,7 +520,8 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
         .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
         .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentRead,
         .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-        .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
+        .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite |
+                         vk::AccessFlagBits2::eColorAttachmentRead,
         .oldLayout = vk::ImageLayout::eUndefined,
         .newLayout = vk::ImageLayout::eColorAttachmentOptimal,
         .image = frame->image,
@@ -597,7 +623,8 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
                 .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
                 .srcAccessMask = vk::AccessFlagBits2::eShaderRead,
                 .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-                .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
+                .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite |
+                                 vk::AccessFlagBits2::eColorAttachmentRead,
                 .oldLayout = vk::ImageLayout::eUndefined,
                 .newLayout = vk::ImageLayout::eColorAttachmentOptimal,
                 .image = hudless_frame.image,
@@ -690,7 +717,8 @@ Frame* Presenter::PrepareBlankFrame(bool present_thread) {
         .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
         .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentRead,
         .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-        .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
+        .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite |
+                         vk::AccessFlagBits2::eColorAttachmentRead,
         .oldLayout = vk::ImageLayout::eUndefined,
         .newLayout = vk::ImageLayout::eColorAttachmentOptimal,
         .image = frame->image,
@@ -1132,24 +1160,8 @@ Frame* Presenter::GetRenderFrame() {
         free_queue.pop();
     }
 
-    const vk::Device device = instance.GetDevice();
-    vk::Result result{};
-
-    const auto wait = [&]() {
-        result = device.waitForFences(frame->present_done, false, std::numeric_limits<u64>::max());
-        return result;
-    };
-
     // Wait for the presentation to be finished so all frame resources are free
-    while (wait() != vk::Result::eSuccess) {
-        if (result == vk::Result::eErrorDeviceLost) {
-            instance.DeviceLost("waiting for a frame");
-        }
-        // Retry if the waiting times out
-        if (result == vk::Result::eTimeout) {
-            continue;
-        }
-    }
+    WaitPresentFence(instance, frame->present_done, "a free presentation frame");
 
     if (frame->width != expected_frame_width || frame->height != expected_frame_height ||
         frame->is_hdr != swapchain.GetHDR()) {

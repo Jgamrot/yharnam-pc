@@ -35,8 +35,10 @@ Swapchain::~Swapchain() {
 }
 
 void Swapchain::Create(u32 width_, u32 height_) {
-    width = width_;
-    height = height_;
+    // A window that is not shown yet reports 0x0, and a zero-extent swapchain is invalid (as
+    // are the blits and render passes that follow it): one pixel until it gets a real size.
+    width = std::max(width_, 1u);
+    height = std::max(height_, 1u);
     needs_recreation = false;
 
     Destroy();

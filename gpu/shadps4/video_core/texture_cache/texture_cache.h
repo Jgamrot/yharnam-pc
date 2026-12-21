@@ -6,6 +6,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <span>
 #include "bbport_toggles.h"
 
 #include <condition_variable>
@@ -19,6 +20,7 @@
 #include "common/lru_cache.h"
 #include "common/slot_vector.h"
 #include "shader_recompiler/resource.h"
+#include "video_core/gpu_events.h"
 #include "video_core/multi_level_page_table.h"
 #include "video_core/texture_cache/blit_helper.h"
 #include "video_core/texture_cache/image.h"
@@ -38,6 +40,16 @@ namespace VideoCore {
 
 class BufferCache;
 class PageManager;
+
+/// bbport: records a view creation or destruction in the image event ring: the VkImageView
+/// validation names and the VkImage it belongs to. A reused view handle gets a new line, so
+/// reading the log last-event-first never maps a handle to the wrong image.
+void RecordImageViewEvent(u64 view_handle, u64 image_handle, u64 image_uid, VAddr address,
+                          u64 size, bool created);
+
+/// bbport: appends the image events so far to the event file at once. A device lost can kill
+/// the process before the next periodic flush, and the last seconds are the ones needed.
+void FlushImageEvents();
 
 class TextureCache {
     // Default values for garbage collection
@@ -215,6 +227,18 @@ public:
         auto& image = slot_images[id];
         return !uid || image.image_uid == uid ? &image : nullptr;
     }
+
+    /// bbport: what recently happened at [address, address+size) (gpu_events.h): the newest
+    /// overlapping creation and destruction, each with how many events ago it was (a counter,
+    /// not a clock: it lines up with the draw trail's timeline).
+    RecentImageActivity RecentActivityFor(VAddr address, u64 size) const;
+
+    /// bbport stress (BB_STRESS_RECREATE): frees and recreates sampled images through the
+    /// normal destroy/create path, leaving the descriptors already recorded for them stale -
+    /// the bug it exposes. `salt` varies how many are recreated and whether the size changes.
+    /// Returns how many were recreated.
+    u32 StressRecreate(std::span<const ImageId> images, u32 salt);
+
     [[nodiscard]] Image& GetImage(ImageId id) {
         auto& image = slot_images[id];
         TouchImage(image);
@@ -382,12 +406,25 @@ private:
     void TrackImageTail(ImageId image_id);
 
     /// Stop tracking CPU reads and writes for image
+    /// An image whose hash is read after the cache lock is released: reading its guest memory
+    /// can take a page fault whose handler waits for the GPU, which can need the cache lock.
+    struct PendingHash {
+        ImageId image_id;
+        u64 uid;
+        VAddr address;
+        u64 size;
+        u64 hash;
+    };
     void UntrackImage(ImageId image_id);
-    void UntrackImageHead(ImageId image_id);
-    void UntrackImageTail(ImageId image_id);
+    void UntrackImageHead(ImageId image_id, std::vector<PendingHash>& pending);
+    void UntrackImageTail(ImageId image_id, std::vector<PendingHash>& pending);
 
-    void MarkAsMaybeDirty(ImageId image_id, Image& image);
+    void MarkAsMaybeDirty(ImageId image_id, Image& image, std::vector<PendingHash>& pending);
     static u64 MaybeDirtyHash(const Image& image);
+
+    /// Hashes the images collected under the lock, with the lock released (reading their guest
+    /// memory can take a fault), then stores the results under the lock.
+    void HashPending(std::vector<PendingHash> pending);
 
     /// Removes the image and any views/surface metas that reference it.
     /// bbport: now: at once, for an image the GPU is done with (ReclaimMemoryFor).

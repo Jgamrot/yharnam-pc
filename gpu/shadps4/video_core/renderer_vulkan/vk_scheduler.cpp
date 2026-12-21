@@ -18,6 +18,7 @@
 #include "common/debug.h"
 #include "common/thread.h"
 #include "imgui/renderer/texture_manager.h"
+#include "video_core/renderer_vulkan/vk_checkpoints.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "bbport_threads.h"
@@ -103,7 +104,9 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
         .renderArea =
             {
                 .offset = {0, 0},
-                .extent = {render_state.width, render_state.height},
+                // A zero extent is invalid; a pass of one pixel at startup costs nothing.
+                .extent = {std::max<u32>(render_state.width, 1),
+                           std::max<u32>(render_state.height, 1)},
             },
         .layerCount = render_state.num_layers,
         .colorAttachmentCount = render_state.num_color_attachments,
@@ -112,13 +115,24 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
         .pStencilAttachment = db.has_stencil ? &stencil_attachment : nullptr,
     };
 
+    // bbport: the pass is the unit between checkpoints (a checkpoint cannot be set inside
+    // one). The attachment views name it: same size, different target is another pass.
+    const u64 pass_hash = [&] {
+        u64 h = reinterpret_cast<uintptr_t>(
+            static_cast<VkImageView>(render_state.color_attachments[0].image_view));
+        h ^= reinterpret_cast<uintptr_t>(
+            static_cast<VkImageView>(render_state.depth_stencil_attachment.image_view));
+        return h;
+    }();
     if (!recording_threaded) {
+        GpuCheckpoint(current_cmdbuf, CheckpointKind::Pass, render_state.width,
+                      render_state.height, render_state.num_color_attachments, pass_hash);
         current_cmdbuf.beginRendering(rendering_info);
         return;
     }
     // The attachment infos live on this stack frame: the recorded closure keeps copies.
     Record([info = rendering_info, color_attachments, depth_attachment,
-            stencil_attachment](vk::CommandBuffer cmdbuf) mutable {
+            stencil_attachment, pass_hash](vk::CommandBuffer cmdbuf) mutable {
         info.pColorAttachments = color_attachments.data();
         if (info.pDepthAttachment) {
             info.pDepthAttachment = &depth_attachment;
@@ -126,6 +140,8 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
         if (info.pStencilAttachment) {
             info.pStencilAttachment = &stencil_attachment;
         }
+        GpuCheckpoint(cmdbuf, CheckpointKind::Pass, info.renderArea.extent.width,
+                      info.renderArea.extent.height, info.colorAttachmentCount, pass_hash);
         cmdbuf.beginRendering(info);
     });
 }
@@ -135,7 +151,10 @@ void Scheduler::EndRendering() {
         return;
     }
     is_rendering = false;
-    Record([](vk::CommandBuffer cmdbuf) { cmdbuf.endRendering(); });
+    Record([](vk::CommandBuffer cmdbuf) {
+        cmdbuf.endRendering();
+        GpuCheckpoint(cmdbuf, CheckpointKind::PassDone);
+    });
 }
 
 void Scheduler::TraceDirectRecording(void* caller) {
@@ -313,7 +332,14 @@ void Scheduler::RecorderThread(std::stop_token stoken) {
         chunk->Execute(current_cmdbuf);
         {
             std::scoped_lock lk{recorder_mutex};
-            free_chunks.push_back(std::move(chunk));
+            // bbport: a command may read RecordData() storage of an earlier chunk (a Push that
+            // did not fit moves the command to the next chunk): an executed chunk is kept for a
+            // few more executions before it can be reused, so those spans stay valid.
+            retired_chunks.push_back(std::move(chunk));
+            if (retired_chunks.size() > 8) {
+                free_chunks.push_back(std::move(retired_chunks.front()));
+                retired_chunks.pop_front();
+            }
             recorder_busy = false;
             if (recorder_queue.empty()) {
                 recorder_idle_cv.notify_all();
@@ -426,6 +452,9 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     SyncRecording();
     // Guest memory copies into staging read by this submission (copy threads).
     WaitHostCopies();
+    // bbport: the submission's tick, so a hang after it can be told from the last draw recorded.
+    GpuCheckpoint(current_cmdbuf, CheckpointKind::Submit, u32(signal_value),
+                  u32(signal_value >> 32));
     Check(current_cmdbuf.end());
 
     const vk::Semaphore timeline = work_semaphore.Handle();

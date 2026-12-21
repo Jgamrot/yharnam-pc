@@ -2,12 +2,17 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <limits>
+#include <mutex>
+#include "common/logging/log.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_semaphore.h"
 
 #include "common/assert.h"
 
 namespace Vulkan {
+
+// bbport: in vk_instance.cpp: a dump with every thread, while the process is stuck.
+void WriteProcessDump(const char* tag, const char* stamp = nullptr);
 
 constexpr u64 WAIT_TIMEOUT = std::numeric_limits<u64>::max();
 
@@ -67,9 +72,25 @@ void Semaphore::Wait(u64 tick) {
 
     // bbport: only a timeout is retried. Device loss returns at once, so retrying it spun
     // forever (frozen game after the driver reset the GPU).
+    // bbport: a wait that never ends takes the whole game with it (the driver reports the loss
+    // only when it gives up). Wait in 10 s steps: say what is waited for, and after 30 s write
+    // a dump with every thread.
+    constexpr u64 WatchdogStepNs = 10'000'000'000ULL;
     vk::Result result;
-    while ((result = instance.GetDevice().waitSemaphores(&wait_info, WAIT_TIMEOUT)) ==
+    u32 steps = 0;
+    while ((result = instance.GetDevice().waitSemaphores(&wait_info, WatchdogStepNs)) ==
            vk::Result::eTimeout) {
+        ++steps;
+        u64 counter{};
+        const vk::Result read =
+            instance.GetDevice().getSemaphoreCounterValue(*semaphore, &counter);
+        LOG_CRITICAL(Render_Vulkan,
+                     "GPU wait watchdog: tick {} not reached after {} s (GPU counter {}: {})",
+                     tick, steps * 10u, counter, vk::to_string(read));
+        if (steps >= 3) {
+            static std::once_flag once;
+            std::call_once(once, [] { WriteProcessDump("gpu-wait"); });
+        }
     }
     if (result != vk::Result::eSuccess) {
         instance.DeviceLost("waiting for the GPU");
